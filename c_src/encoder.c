@@ -2,6 +2,8 @@
 // See the LICENSE file for more information.
 
 #include <assert.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "jiffy.h"
@@ -82,7 +84,7 @@ typedef struct {
 // String constants for pretty printing.
 // Every string starts with its length.
 #define NUM_SHIFTS 8
-static char* shifts[NUM_SHIFTS] = {
+static const char* const shifts[NUM_SHIFTS] = {
     "\x01\n",
     "\x03\n  ",
     "\x05\n    ",
@@ -97,7 +99,7 @@ static char* shifts[NUM_SHIFTS] = {
 static inline ERL_NIF_TERM
 termstack_save(ErlNifEnv* env, TermStack* stack)
 {
-    return enif_make_tuple_from_array(env, stack->elements, stack->top);
+    return enif_make_tuple_from_array(env, stack->elements, (unsigned int)stack->top);
 }
 
 static inline int
@@ -109,7 +111,7 @@ termstack_restore(ErlNifEnv* env, ERL_NIF_TERM from, TermStack* stack)
     if(enif_get_tuple(env, from, &arity, &elements)) {
         assert(arity > 0 && "Erlang bug: enif_get_tuple returned a negative arity");
 
-        stack->top = arity;
+        stack->top = (size_t)arity;
 
         if(arity <= SMALL_TERMSTACK_SIZE) {
             stack->elements = &stack->__default_elements[0];
@@ -127,7 +129,7 @@ termstack_restore(ErlNifEnv* env, ERL_NIF_TERM from, TermStack* stack)
             }
         }
 
-        memcpy(stack->elements, elements, arity * sizeof(ERL_NIF_TERM));
+        memcpy(stack->elements, elements, (size_t)arity * sizeof(ERL_NIF_TERM));
         return 1;
     }
 
@@ -392,50 +394,7 @@ enc_unknown(Encoder* e, ERL_NIF_TERM value) {
     return 1;
 }
 
-static inline int
-enc_special_character(Encoder* e, int val) {
-    switch(val) {
-        case '\"':
-        case '\\':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = val;
-            return 1;
-        case '\b':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'b';
-            return 1;
-        case '\f':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'f';
-            return 1;
-        case '\n':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'n';
-            return 1;
-        case '\r':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'r';
-            return 1;
-        case '\t':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 't';
-            return 1;
-        case '/':
-            if(!e->escape_forward_slashes) {
-                return 0;
-            }
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = '/';
-            return 1;
-        default:
-            if(val < 0x20) {
-                e->i += unicode_uescape(val, &(e->p[e->i]));
-                return 1;
-            }
-
-            return 0;
-    }
-}
+#define MAX_ESCAPE_LEN 12
 
 // ERL_NIF_UTF8 was added in NIF 2.17 (OTP 26). We detect it to know
 // if we can pass it to enif_get_atom()
@@ -444,18 +403,160 @@ enc_special_character(Encoder* e, int val) {
 #define JIFFY_ENIF_HAS_UTF8 1
 #endif
 
+// Compact 256-entry escape lookup table:
+//   0   : unescaped printable ASCII (0x20..0x7F except '"', '/', '\\')
+//   1   : control character < 0x20 requiring 6-byte \u00XX escape
+//   2   : non-ASCII byte >= 0x80
+//   3   : '/' (escaped as \/ only when e->escape_forward_slashes != 0)
+//   > 3 : second byte of unconditional 2-byte escape \X ('"', '\\', 'b', 'f', 'n', 'r', 't')
+static const unsigned char enc_escape_tab[256] = {
+    /* 0x00 */   1,   1,   1,   1,   1,   1,   1,   1, 'b', 't', 'n',   1, 'f', 'r',   1,   1,
+    /* 0x10 */   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,
+    /* 0x20 */   0,   0, '"',   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   3,
+    /* 0x30 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x40 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x50 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,'\\',   0,   0,   0,
+    /* 0x60 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x70 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x80 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0x90 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xA0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xB0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xC0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xD0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xE0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xF0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2
+};
+
+static int
+enc_quoted_slow(Encoder* e,
+                const unsigned char* JIFFY_RESTRICT data,
+                size_t size,
+                size_t i,
+                int latin1_only)
+{
+    while(i < size) {
+        unsigned char c;
+        unsigned char esc;
+
+        if(JIFFY_UNLIKELY(e->cap - e->i <= (size_t)(MAX_ESCAPE_LEN + 1))) {
+            if(JIFFY_UNLIKELY((size - i) > SIZE_MAX - (MAX_ESCAPE_LEN + 2))) {
+                return 0;
+            }
+            if(!enc_ensure(e, (size - i) + MAX_ESCAPE_LEN + 2)) {
+                return 0;
+            }
+        }
+
+        c = data[i];
+        esc = enc_escape_tab[c];
+
+        if(esc > 3) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = esc;
+            e->i += 2;
+            i++;
+        } else if(esc == 1) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = 'u';
+            dst[2] = '0';
+            dst[3] = '0';
+            dst[4] = (unsigned char)hexdigits[c >> 4];
+            dst[5] = (unsigned char)hexdigits[c & 0x0F];
+            e->i += 6;
+            i++;
+        } else if(esc == 3 && e->escape_forward_slashes) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = '/';
+            e->i += 2;
+            i++;
+        } else if(esc != 2) {
+            size_t copied = jiffy_encode_copy_ascii(
+                e->p + e->i, e->cap - e->i,
+                data + i, size - i, e->escape_forward_slashes);
+            assert(copied > 0);
+            e->i += copied;
+            i += copied;
+        } else if(JIFFY_UNLIKELY(latin1_only)) {
+            int esc_len;
+            if(JIFFY_UNLIKELY(e->uescape)) {
+                esc_len = unicode_uescape((int)c, e->p + e->i);
+            } else {
+                esc_len = unicode_to_utf8((int)c, e->p + e->i);
+            }
+            if(JIFFY_UNLIKELY(esc_len < 0)) {
+                return 0;
+            }
+            e->i += (size_t)esc_len;
+            i++;
+        } else if(JIFFY_UNLIKELY(e->uescape)) {
+            size_t ulen = utf8_validate(data + i, size - i);
+            int uval;
+            int esc_len;
+            if(JIFFY_UNLIKELY(ulen == 0)) {
+                return 0;
+            }
+            uval = utf8_to_unicode((unsigned char*)(data + i), size - i);
+            if(JIFFY_UNLIKELY(uval < 0)) {
+                return 0;
+            }
+            esc_len = unicode_uescape(uval, e->p + e->i);
+            if(JIFFY_UNLIKELY(esc_len < 0)) {
+                return 0;
+            }
+            e->i += (size_t)esc_len;
+            i += ulen;
+        } else {
+            // Non-ASCII UTF-8 run: scan ahead with SIMD up to the next escape
+            // character, then validate the entire slice with Keiser-Lemire SIMD.
+            size_t start = i;
+            size_t run;
+            i = e->escape_forward_slashes
+                ? jiffy_scan_utf8_string_body_slashes(data, size, i)
+                : jiffy_scan_utf8_string_body(data, size, i);
+            run = i - start;
+            if(JIFFY_UNLIKELY(!utf8_validate_range(data + start, run))) {
+                return 0;
+            }
+            if(JIFFY_UNLIKELY(e->cap - e->i < run + 1)) {
+                if(JIFFY_UNLIKELY((size - start) > SIZE_MAX - (MAX_ESCAPE_LEN + 2))) {
+                    return 0;
+                }
+                if(!enc_ensure(e, (size - start) + MAX_ESCAPE_LEN + 2)) {
+                    return 0;
+                }
+            }
+            memcpy(e->p + e->i, data + start, run);
+            e->i += run;
+        }
+    }
+
+    if(JIFFY_UNLIKELY(e->i >= e->cap)) {
+        if(!enc_ensure(e, 1)) {
+            return 0;
+        }
+    }
+
+    e->p[e->i++] = '\"';
+    e->count++;
+
+    return 1;
+}
+
 static inline int
 enc_quoted(Encoder* e,
            const unsigned char* JIFFY_RESTRICT data,
            size_t size,
            int latin1_only)
 {
-    static const int MAX_ESCAPE_LEN = 12;
-    size_t i = 0;
-    size_t start;
-    size_t ulen;
-    int uval;
-    int esc_len;
+    size_t copied;
+
+    if(JIFFY_UNLIKELY(size > SIZE_MAX - (MAX_ESCAPE_LEN + 2))) {
+        return 0;
+    }
 
     if(!enc_ensure(e, size + MAX_ESCAPE_LEN + 1)) {
         return 0;
@@ -463,93 +564,17 @@ enc_quoted(Encoder* e,
 
     e->p[e->i++] = '\"';
 
-    while(i < size) {
-        if(!enc_ensure(e, MAX_ESCAPE_LEN)) {
-            return 0;
-        }
+    copied = jiffy_encode_copy_ascii(
+        e->p + e->i, e->cap - e->i, data, size, e->escape_forward_slashes);
+    e->i += copied;
 
-        if(JIFFY_UNLIKELY(enc_special_character(e, data[i]))) {
-            i++;
-        } else if(JIFFY_LIKELY(data[i] < 0x80)) {
-            // Scan ahead for plain ASCII chars that don't need escaping.
-            start = i;
-            i++;
-            if(e->escape_forward_slashes) {
-                while(i < size
-                        && data[i] >= 0x20
-                        && data[i] < 0x80
-                        && data[i] != '\"'
-                        && data[i] != '\\'
-                        && data[i] != '/') {
-                    i++;
-                }
-            } else {
-                i = jiffy_scan_ascii_string_body(data, size, i);
-            }
-            size_t run = i - start;
-            if(!enc_ensure(e, run)) {
-                return 0;
-            }
-            memcpy(&(e->p[e->i]), &data[start], run);
-            e->i += run;
-        } else if(latin1_only) {
-            if(JIFFY_UNLIKELY(e->uescape)) {
-                e->i += unicode_uescape((int)data[i], &(e->p[e->i]));
-            } else {
-                e->i += unicode_to_utf8((int)data[i], &(e->p[e->i]));
-            }
-            i++;
-        } else if(JIFFY_UNLIKELY(e->uescape)) {
-            ulen = utf8_validate((unsigned char*)&(data[i]), size - i);
-            if(JIFFY_UNLIKELY(ulen == 0)) {
-                return 0;
-            }
-            uval = utf8_to_unicode((unsigned char*)&(data[i]), size - i);
-            if(uval < 0) {
-                return 0;
-            }
-            esc_len = unicode_uescape(uval, &(e->p[e->i]));
-            if(esc_len < 0) {
-                return 0;
-            }
-            e->i += esc_len;
-            i += ulen;
-        } else {
-            // Non-ASCII UTF-8 . Scan through the run first and then validate
-            // the whole thing, kinda how we do it for ASCII only.
-            start = i;
-            i++;
-            if(e->escape_forward_slashes) {
-                while(i < size
-                        && data[i] >= 0x20
-                        && data[i] != '\"'
-                        && data[i] != '\\'
-                        && data[i] != '/') {
-                    i++;
-                }
-            } else {
-                i = jiffy_scan_utf8_string_body(data, size, i);
-            }
-            size_t run = i - start;
-            if(JIFFY_UNLIKELY(!utf8_validate_range(&data[start], run))) {
-                return 0;
-            }
-            if(JIFFY_UNLIKELY(!enc_ensure(e, run))) {
-                return 0;
-            }
-            memcpy(&(e->p[e->i]), &data[start], run);
-            e->i += run;
-        }
+    if(JIFFY_LIKELY(copied == size)) {
+        e->p[e->i++] = '\"';
+        e->count++;
+        return 1;
     }
 
-    if(!enc_ensure(e, 1)) {
-        return 0;
-    }
-
-    e->p[e->i++] = '\"';
-    e->count++;
-
-    return 1;
+    return enc_quoted_slow(e, data, size, copied, latin1_only);
 }
 
 static int
@@ -588,18 +613,18 @@ enc_string(Encoder* e, ERL_NIF_TERM val)
 
 // From https://www.slideshare.net/andreialexandrescu1/three-optimization-tips-for-c-15708507
 
-#define P01 10
-#define P02 100
-#define P03 1000
-#define P04 10000
-#define P05 100000
-#define P06 1000000
-#define P07 10000000
-#define P08 100000000
-#define P09 1000000000
-#define P10 10000000000
-#define P11 100000000000L
-#define P12 1000000000000L
+#define P01 10ULL
+#define P02 100ULL
+#define P03 1000ULL
+#define P04 10000ULL
+#define P05 100000ULL
+#define P06 1000000ULL
+#define P07 10000000ULL
+#define P08 100000000ULL
+#define P09 1000000000ULL
+#define P10 10000000000ULL
+#define P11 100000000000ULL
+#define P12 1000000000000ULL
 
 static inline int
 digits10(ErlNifUInt64 v)
@@ -634,24 +659,34 @@ u64ToAsciiTable(unsigned char *dst, ErlNifUInt64 value)
         "4041424344454647484950515253545556575859"
         "6061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
+    if (value < 10) {
+        dst[0] = (unsigned char)('0' + (unsigned int)value);
+        return 1;
+    }
+    if (value < 100) {
+        const unsigned int idx = (unsigned int)value * 2;
+        dst[0] = (unsigned char)digits[idx];
+        dst[1] = (unsigned char)digits[idx + 1];
+        return 2;
+    }
     const int length = digits10(value);
     int next = length - 1;
     while (value >= 100) {
-        const int i = (value % 100) * 2;
+        const int i = (int)((value % 100) * 2);
         value /= 100;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
+        dst[next] = (unsigned char)digits[i + 1];
+        dst[next - 1] = (unsigned char)digits[i];
         next -= 2;
     }
     // Handle last 1-2 digits.
     if (value < 10) {
-        dst[next] = '0' + (unsigned int) value;
+        dst[next] = (unsigned char)('0' + (unsigned int) value);
     } else {
-        const int i = (unsigned int) value * 2;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
+        const int i = (int)((unsigned int) value * 2);
+        dst[next] = (unsigned char)digits[i + 1];
+        dst[next - 1] = (unsigned char)digits[i];
     }
-    return length;
+    return (unsigned int)length;
 }
 
 static inline unsigned
@@ -731,11 +766,11 @@ enc_object_key(ErlNifEnv *env, Encoder* e, ERL_NIF_TERM val)
 static int
 enc_shift(Encoder* e) {
     int i;
-    char* shift;
+    const char* shift;
     assert(e->shiftcnt >= 0 && "Invalid shift count.");
     shift = shifts[MIN(e->shiftcnt, NUM_SHIFTS-1)];
 
-    if(!enc_literal(e, shift + 1, *shift))
+    if(!enc_literal(e, shift + 1, (size_t)(unsigned char)*shift))
         return 0;
 
     // Finish the rest of this shift it's it bigger than
@@ -768,6 +803,15 @@ enc_end_object(Encoder* e)
 }
 
 static inline int
+enc_empty_object(Encoder* e)
+{
+    if(JIFFY_LIKELY(!e->pretty)) {
+        return enc_literal(e, "{}", 2);
+    }
+    return enc_start_object(e) && enc_end_object(e);
+}
+
+static inline int
 enc_start_array(Encoder* e)
 {
     e->count++;
@@ -787,6 +831,15 @@ enc_end_array(Encoder* e)
 }
 
 static inline int
+enc_empty_array(Encoder* e)
+{
+    if(JIFFY_LIKELY(!e->pretty)) {
+        return enc_literal(e, "[]", 2);
+    }
+    return enc_start_array(e) && enc_end_array(e);
+}
+
+static inline int
 enc_colon(Encoder* e)
 {
     if(e->pretty)
@@ -803,48 +856,254 @@ enc_comma(Encoder* e)
     return 1;
 }
 
-// Build an interleaved [k1, v1, k2, v2, ...] list from a map itertor. Then
-// encoder can stream the object out so we don't have to build a tuple and then
-// have to do an enif_get_tuple in the encode pass thus saving some allocations
-// and CPU resources.
-//
-static int
-enc_map_to_memberlist(ErlNifEnv* env, ERL_NIF_TERM map, ERL_NIF_TERM* out)
+// Fused object/map member prefix ('{' or ',') + key + ':' encoder.
+// Returns:
+//   1 : ok
+//   0 : invalid object member key
+//  -1 : internal buffer allocation failure
+static inline int
+enc_member_key_colon(ErlNifEnv* env, Encoder* e, char prefix, ERL_NIF_TERM key)
 {
-    ErlNifMapIterator iter;
-    size_t size;
+    ErlNifBinary kbin;
 
-    ERL_NIF_TERM list;
-    ERL_NIF_TERM key;
-    ERL_NIF_TERM val;
+    if(JIFFY_LIKELY(!e->pretty && e->have_buffer
+            && enif_inspect_binary(env, key, &kbin)
+            && kbin.size <= (e->cap - e->i)
+            && (e->cap - e->i - kbin.size) > (MAX_ESCAPE_LEN + 4))) {
+        unsigned char* dst = e->p + e->i;
+        size_t copied;
 
-    if(!enif_get_map_size(env, map, &size)) {
-        return 0;
-    }
+        dst[0] = (unsigned char)prefix;
+        dst[1] = '\"';
+        copied = jiffy_encode_copy_ascii(
+            dst + 2, (e->cap - e->i) - 2,
+            kbin.data, kbin.size, e->escape_forward_slashes);
+        if(JIFFY_LIKELY(copied == kbin.size)) {
+            dst[2 + copied] = '\"';
+            dst[3 + copied] = ':';
+            e->i += copied + 4;
+            if(prefix == '{') {
+                e->shiftcnt++;
+                e->count += 2;
+            } else {
+                e->count++;
+            }
+            return 1;
+        }
 
-    list = enif_make_list(env, 0);
-
-    if(size == 0) {
-        *out = list;
+        if(prefix == '{') {
+            e->shiftcnt++;
+            e->count++;
+        }
+        e->i += 2 + copied;
+        if(!enc_quoted_slow(e, kbin.data, kbin.size, copied, 0)) {
+            return 0;
+        }
+        if(!enc_char(e, ':')) {
+            return -1;
+        }
         return 1;
     }
 
-    if(!enif_map_iterator_create(env, map, &iter, ERL_NIF_MAP_ITERATOR_HEAD)) {
+    if(prefix == '{') {
+        if(!enc_start_object(e)) {
+            return -1;
+        }
+    } else {
+        if(!enc_comma(e)) {
+            return -1;
+        }
+    }
+    if(!enc_object_key(env, e, key)) {
         return 0;
     }
+    if(!enc_colon(e)) {
+        return -1;
+    }
+    return 1;
+}
+
+// Segmented C stack of active ErlNifMapIterators.
+// Blocks are never relocated in memory once allocated so internal ERTS
+// iterator pointers remain pinned for their entire lifetime, and map nesting
+// up to depth 16 uses zero heap allocations.
+#define MAPITER_BLOCK_SIZE 16
+
+typedef struct MapIterBlock {
+    ErlNifMapIterator iters[MAPITER_BLOCK_SIZE];
+    size_t stack_pos[MAPITER_BLOCK_SIZE];
+    struct MapIterBlock* prev;
+} MapIterBlock;
+
+typedef struct {
+    MapIterBlock* curr_block;
+    size_t top_in_block;
+    size_t total_top;
+    MapIterBlock first_block;
+} MapIterStack;
+
+static inline void
+mapiter_init(MapIterStack* ms)
+{
+    ms->curr_block = &ms->first_block;
+    ms->first_block.prev = NULL;
+    ms->top_in_block = 0;
+    ms->total_top = 0;
+}
+
+static inline ErlNifMapIterator*
+mapiter_alloc_slot(MapIterStack* ms)
+{
+    if(JIFFY_UNLIKELY(ms->top_in_block == MAPITER_BLOCK_SIZE)) {
+        MapIterBlock* blk = (MapIterBlock*) enif_alloc(sizeof(MapIterBlock));
+        if(!blk) {
+            return NULL;
+        }
+        blk->prev = ms->curr_block;
+        ms->curr_block = blk;
+        ms->top_in_block = 0;
+    }
+    return &ms->curr_block->iters[ms->top_in_block];
+}
+
+static inline void
+mapiter_commit_slot(MapIterStack* ms)
+{
+    assert(ms->top_in_block < MAPITER_BLOCK_SIZE);
+    ms->top_in_block++;
+    ms->total_top++;
+}
+
+static inline ErlNifMapIterator*
+mapiter_top(MapIterStack* ms)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    return &ms->curr_block->iters[ms->top_in_block - 1];
+}
+
+static inline void
+mapiter_set_top_pos(MapIterStack* ms, size_t stack_pos)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    ms->curr_block->stack_pos[ms->top_in_block - 1] = stack_pos;
+}
+
+static inline void
+mapiter_pop_destroy(ErlNifEnv* env, MapIterStack* ms)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    ms->top_in_block--;
+    ms->total_top--;
+    enif_map_iterator_destroy(env, &ms->curr_block->iters[ms->top_in_block]);
+    if(JIFFY_UNLIKELY(ms->top_in_block == 0 && ms->curr_block != &ms->first_block)) {
+        MapIterBlock* old_blk = ms->curr_block;
+        ms->curr_block = old_blk->prev;
+        ms->top_in_block = MAPITER_BLOCK_SIZE;
+        enif_free(old_blk);
+    }
+}
+
+static inline void
+mapiter_destroy_all(ErlNifEnv* env, MapIterStack* ms)
+{
+    if(JIFFY_UNLIKELY(ms->top_in_block == 0 && ms->curr_block != &ms->first_block)) {
+        MapIterBlock* empty_blk = ms->curr_block;
+        ms->curr_block = empty_blk->prev;
+        ms->top_in_block = (ms->total_top > 0) ? MAPITER_BLOCK_SIZE : 0;
+        enif_free(empty_blk);
+    }
+    while(ms->total_top > 0) {
+        mapiter_pop_destroy(env, ms);
+    }
+    assert(ms->curr_block == &ms->first_block && ms->top_in_block == 0);
+}
+
+// Materialize ONLY the remaining unencoded (key, val) pairs of an active C
+// ErlNifMapIterator into a forward-ordered [k_rem1, v_rem1, ...] Erlang list
+// when cooperative NIF yielding triggers.
+static int
+mapiter_materialize_one(ErlNifEnv* env, ErlNifMapIterator* iter, ERL_NIF_TERM* out)
+{
+    ERL_NIF_TERM inline_buf[128];
+    ERL_NIF_TERM* buf = inline_buf;
+    size_t cap = 128;
+    size_t len = 0;
 
     do {
-        if(!enif_map_iterator_get_pair(env, &iter, &key, &val)) {
-            enif_map_iterator_destroy(env, &iter);
+        ERL_NIF_TERM k;
+        ERL_NIF_TERM v;
+        if(!enif_map_iterator_get_pair(env, iter, &k, &v)) {
+            if(buf != inline_buf) {
+                enif_free(buf);
+            }
             return 0;
         }
-        list = enif_make_list_cell(env, val, list);
-        list = enif_make_list_cell(env, key, list);
-    } while(enif_map_iterator_next(env, &iter));
+        if(JIFFY_UNLIKELY(len + 2 > cap)) {
+            size_t new_cap = cap * 2;
+            ERL_NIF_TERM* new_buf;
+            if(buf == inline_buf) {
+                new_buf = (ERL_NIF_TERM*) enif_alloc(new_cap * sizeof(ERL_NIF_TERM));
+                if(new_buf) {
+                    memcpy(new_buf, inline_buf, len * sizeof(ERL_NIF_TERM));
+                }
+            } else {
+                new_buf = (ERL_NIF_TERM*) enif_realloc(buf, new_cap * sizeof(ERL_NIF_TERM));
+            }
+            if(!new_buf) {
+                if(buf != inline_buf) {
+                    enif_free(buf);
+                }
+                return 0;
+            }
+            buf = new_buf;
+            cap = new_cap;
+        }
+        buf[len++] = k;
+        buf[len++] = v;
+    } while(enif_map_iterator_prev(env, iter));
 
-    enif_map_iterator_destroy(env, &iter);
+    if(JIFFY_LIKELY(len <= (size_t)UINT_MAX)) {
+        *out = enif_make_list_from_array(env, buf, (unsigned int)len);
+    } else {
+        ERL_NIF_TERM list = enif_make_list(env, 0);
+        size_t idx = len;
+        while(idx > 0) {
+            idx--;
+            list = enif_make_list_cell(env, buf[idx], list);
+        }
+        *out = list;
+    }
 
-    *out = list;
+    if(buf != inline_buf) {
+        enif_free(buf);
+    }
+    return 1;
+}
+
+static int
+mapiter_materialize_all(ErlNifEnv* env, Encoder* e, MapIterStack* ms, TermStack* stack)
+{
+    (void)e;
+    while(ms->total_top > 0) {
+        size_t idx;
+        ErlNifMapIterator* iter;
+        size_t pos;
+        ERL_NIF_TERM rem_list;
+
+        assert(ms->top_in_block > 0);
+        idx = ms->top_in_block - 1;
+        iter = &ms->curr_block->iters[idx];
+        pos = ms->curr_block->stack_pos[idx];
+
+        assert(pos + 1 < stack->top);
+        assert(enif_is_identical(stack->elements[pos + 1], e->atoms->ref_map));
+
+        if(!mapiter_materialize_one(env, iter, &rem_list)) {
+            return 0;
+        }
+        stack->elements[pos] = rem_list;
+        mapiter_pop_destroy(env, ms);
+    }
     return 1;
 }
 
@@ -923,6 +1182,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         ERL_NIF_TERM iolist)
 {
     TermStack stack;
+    MapIterStack map_stack;
 
     ERL_NIF_TERM ret = 0;
 
@@ -933,6 +1193,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
     const ERL_NIF_TERM* tuple;
     ERL_NIF_TERM tmp_argv[3];
     int arity;
+    int mk_rc;
     ErlNifSInt64 lval;
     double dval;
     ErlNifBinary bin;
@@ -949,6 +1210,8 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         return enif_make_badarg(env);
     }
 
+    mapiter_init(&map_stack);
+
     e->iolist = iolist;
 
     start = e->iosize + e->i;
@@ -961,6 +1224,17 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         if(bytes_processed >= yt) {
 
             assert(enif_is_list(env, e->iolist));
+
+            // ErlNifMapIterator is tied to the current NIF call's ErlNifEnv*.
+            // Materialize only remaining unencoded map pairs into [k, v, ...]
+            // lists on TermStack and destroy all C iterators before yielding.
+            if(JIFFY_UNLIKELY(map_stack.total_top > 0)) {
+                if(!mapiter_materialize_all(env, e, &map_stack, &stack)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+            }
+            assert(map_stack.total_top == 0 && map_stack.curr_block == &map_stack.first_block);
 
             if(res == 0) {
                 e = enc_to_resource(env, e, &res);
@@ -1006,16 +1280,11 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                     ret = enc_obj_error(e, "invalid_object_member_arity", item);
                     goto done;
                 }
-                if(!enc_comma(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_object_key(env, e, tuple[0])) {
-                    ret = enc_obj_error(e, "invalid_object_member_key", tuple[0]);
-                    goto done;
-                }
-                if(!enc_colon(e)) {
-                    ret = enc_error(e, "internal_error");
+                mk_rc = enc_member_key_colon(env, e, ',', tuple[0]);
+                if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                    ret = (mk_rc == 0)
+                        ? enc_obj_error(e, "invalid_object_member_key", tuple[0])
+                        : enc_error(e, "internal_error");
                     goto done;
                 }
 
@@ -1037,35 +1306,64 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 
                 enc_push(e, &stack, curr, e->atoms->ref_array, item);
             } else {
-                // The only marker left is the one for maps, and those are
-                // encoded as [k1, v1, ...]
+                // Map continuation: `curr` is either [] (close '}'), an immediate
+                // integer token referencing the top C ErlNifMapIterator on
+                // map_stack, or a [k1, v1, ...] list materialized across a yield.
                 curr = termstack_pop(&stack);
 
-                if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
+                if(enif_is_empty_list(env, curr)) {
                     if(!enc_end_object(e)) {
                         ret = enc_error(e, "internal_error");
                         goto done;
                     }
                     continue;
                 }
-                if(!enif_get_list_cell(env, curr, &mval, &curr)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_comma(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_object_key(env, e, mkey)) {
-                    ret = enc_obj_error(e, "invalid_object_member_key", mkey);
-                    goto done;
-                }
-                if(!enc_colon(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
 
-                enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+                if(JIFFY_LIKELY(!enif_is_list(env, curr))) {
+                    ErlNifMapIterator* iter = mapiter_top(&map_stack);
+                    int has_more;
+
+                    if(!enif_map_iterator_get_pair(env, iter, &mkey, &mval)) {
+                        ret = enc_error(e, "internal_error");
+                        goto done;
+                    }
+                    has_more = enif_map_iterator_prev(env, iter);
+                    if(!has_more) {
+                        mapiter_pop_destroy(env, &map_stack);
+                        curr = enif_make_list(env, 0);
+                    }
+
+                    mk_rc = enc_member_key_colon(env, e, ',', mkey);
+                    if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                        ret = (mk_rc == 0)
+                            ? enc_obj_error(e, "invalid_object_member_key", mkey)
+                            : enc_error(e, "internal_error");
+                        goto done;
+                    }
+
+                    if(has_more) {
+                        mapiter_set_top_pos(&map_stack, stack.top);
+                    }
+                    enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+                } else {
+                    if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
+                        ret = enc_error(e, "internal_error");
+                        goto done;
+                    }
+                    if(!enif_get_list_cell(env, curr, &mval, &curr)) {
+                        ret = enc_error(e, "internal_error");
+                        goto done;
+                    }
+                    mk_rc = enc_member_key_colon(env, e, ',', mkey);
+                    if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                        ret = (mk_rc == 0)
+                            ? enc_obj_error(e, "invalid_object_member_key", mkey)
+                            : enc_error(e, "internal_error");
+                        goto done;
+                    }
+
+                    enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+                }
             }
             continue;
         }
@@ -1132,12 +1430,8 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 ret = enc_obj_error(e, "invalid_object", curr);
                 goto done;
             }
-            if(!enc_start_object(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
             if(!enif_get_list_cell(env, tuple[0], &item, &curr)) {
-                if(!enc_end_object(e)) {
+                if(!enc_empty_object(e)) {
                     ret = enc_error(e, "internal_error");
                     goto done;
                 }
@@ -1151,59 +1445,96 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 ret = enc_obj_error(e, "invalid_object_member_arity", item);
                 goto done;
             }
-            if(!enc_object_key(env, e, tuple[0])) {
-                ret = enc_obj_error(e, "invalid_object_member_key", tuple[0]);
-                goto done;
-            }
-            if(!enc_colon(e)) {
-                ret = enc_error(e, "internal_error");
+            mk_rc = enc_member_key_colon(env, e, '{', tuple[0]);
+            if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                ret = (mk_rc == 0)
+                    ? enc_obj_error(e, "invalid_object_member_key", tuple[0])
+                    : enc_error(e, "internal_error");
                 goto done;
             }
 
             enc_push(e, &stack, curr, e->atoms->ref_object, tuple[1]);
         } else if(type == ERL_NIF_TERM_TYPE_MAP) {
-            // A map is encoded as a flat [k1, v1, ...] list
-            if(!enc_map_to_memberlist(env, curr, &curr)) {
+            size_t map_size;
+            if(!enif_get_map_size(env, curr, &map_size)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-            if(!enc_start_object(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-            if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
-                if(!enc_end_object(e)) {
+            if(map_size == 0) {
+                if(!enc_empty_object(e)) {
                     ret = enc_error(e, "internal_error");
                     goto done;
                 }
                 continue;
             }
-            if(!enif_get_list_cell(env, curr, &mval, &curr)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-            if(!enc_object_key(env, e, mkey)) {
-                ret = enc_obj_error(e, "invalid_object_member_key", mkey);
-                goto done;
-            }
-            if(!enc_colon(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
+            if(map_size == 1) {
+                ErlNifMapIterator one_iter;
+                int ok;
+                if(!enif_map_iterator_create(env, curr, &one_iter, ERL_NIF_MAP_ITERATOR_TAIL)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                ok = enif_map_iterator_get_pair(env, &one_iter, &mkey, &mval);
+                enif_map_iterator_destroy(env, &one_iter);
+                if(!ok) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                mk_rc = enc_member_key_colon(env, e, '{', mkey);
+                if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                    ret = (mk_rc == 0)
+                        ? enc_obj_error(e, "invalid_object_member_key", mkey)
+                        : enc_error(e, "internal_error");
+                    goto done;
+                }
+                enc_push(e, &stack, enif_make_list(env, 0), e->atoms->ref_map, mval);
+            } else {
+                ErlNifMapIterator* iter = mapiter_alloc_slot(&map_stack);
+                ERL_NIF_TERM next_rest;
+                int has_more;
 
-            enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+                if(!iter || !enif_map_iterator_create(env, curr, iter, ERL_NIF_MAP_ITERATOR_TAIL)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                mapiter_commit_slot(&map_stack);
+
+                if(!enif_map_iterator_get_pair(env, iter, &mkey, &mval)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                has_more = enif_map_iterator_prev(env, iter);
+                if(JIFFY_UNLIKELY(!has_more)) {
+                    mapiter_pop_destroy(env, &map_stack);
+                    next_rest = enif_make_list(env, 0);
+                } else {
+                    next_rest = enif_make_int(env, 0);
+                }
+
+                mk_rc = enc_member_key_colon(env, e, '{', mkey);
+                if(JIFFY_UNLIKELY(mk_rc <= 0)) {
+                    ret = (mk_rc == 0)
+                        ? enc_obj_error(e, "invalid_object_member_key", mkey)
+                        : enc_error(e, "internal_error");
+                    goto done;
+                }
+
+                if(JIFFY_LIKELY(has_more)) {
+                    mapiter_set_top_pos(&map_stack, stack.top);
+                }
+                enc_push(e, &stack, next_rest, e->atoms->ref_map, mval);
+            }
         } else if(JIFFY_LIKELY(type == ERL_NIF_TERM_TYPE_LIST)) {
+            if(!enif_get_list_cell(env, curr, &item, &curr)) {
+                if(!enc_empty_array(e)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                continue;
+            }
             if(!enc_start_array(e)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
-            }
-
-            if(!enif_get_list_cell(env, curr, &item, &curr)) {
-                if(!enc_end_array(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                continue;
             }
 
             enc_push(e, &stack, curr, e->atoms->ref_array, item);
@@ -1231,6 +1562,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 done:
     // Count the last term too
     bump_used_reds(env, (e->iosize + e->i) - start, e->bytes_per_red);
+    mapiter_destroy_all(env, &map_stack);
     termstack_destroy(&stack);
 
     return ret;

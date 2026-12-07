@@ -351,6 +351,7 @@ typedef struct ffc_json_number {
 } ffc_json_number;
 
 ffc_result ffc_parse_json_number(const char *start, const char *end, ffc_json_number *out);
+FFC_API ffc_result ffc_validate_json_number(const char *start, const char *end);
 
 /**
  * Exact fixed-notation formatting, equivalent to printf("%.*f", places, value)
@@ -1377,7 +1378,7 @@ ffc_parsed ffc_parse_number_string(
   uint64_t i = 0; // an unsigned int avoids signed overflows (which are bad)
 
   // Integer scan: the first 5 digits are read straight-line, longer runs
-  // continue in the while loop. The common 1-5 digit case stays branch-light.
+  // accelerate via 8-digit/4-digit SWAR before finishing remaining digits.
   if ((p != pend) && ffc_is_integer(*p)) {
     i = (uint64_t)(*p++ - '0');
     if ((p != pend) && ffc_is_integer(*p)) {
@@ -1388,6 +1389,7 @@ ffc_parsed ffc_parse_number_string(
           i = FFC_DIGIT_ACC10(i, *p++ - '0');
           if ((p != pend) && ffc_is_integer(*p)) {
             i = FFC_DIGIT_ACC10(i, *p++ - '0');
+            ffc_loop_parse_if_eight_digits(&p, pend, &i);
             while ((p != pend) && ffc_is_integer(*p)) {
               i = FFC_DIGIT_ACC10(i, *p - '0'); // might overflow, handled later
               ++p;
@@ -1846,7 +1848,7 @@ void ffc_sv_extend_unchecked(ffc_sv* sv, ffc_bigint_limb_span s) {
 
   size_t s_bytes = s.len * sizeof(ffc_bigint_limb);
   memcpy(ptr, s.ptr, s_bytes);
-  sv->len += s.len;
+  sv->len = (uint16_t)(sv->len + s.len);
 }
 
 // try to add items to the vector, returning if items were added
@@ -2344,7 +2346,7 @@ bool ffc_bigint_shl_limbs(ffc_bigint* me, size_t n) {
     // ffc_bigint_limb *last = first + n;
     // ::std::fill(first, last, 0);
     memset(first, 0, n * sizeof(ffc_bigint_limb));
-    me->vec.len += n;
+    me->vec.len = (uint16_t)(me->vec.len + n);
     return true;
   } else {
     return true;
@@ -3712,7 +3714,7 @@ ffc_result ffc_parse_json_number(const char *start, const char *end,
   ffc_result answer;
 
   if (start == end) {
-    answer.ptr = (char *)start;
+    answer.ptr = start;
     answer.outcome = FFC_OUTCOME_INVALID_INPUT;
     return answer;
   }
@@ -3724,26 +3726,36 @@ ffc_result ffc_parse_json_number(const char *start, const char *end,
   ffc_parsed pns = ffc_parse_number_string(start, end, opts, true);
 
   if (!pns.valid) {
-    answer.ptr = (char *)pns.lastmatch;
+    answer.ptr = pns.lastmatch;
     answer.outcome = FFC_OUTCOME_INVALID_INPUT;
     return answer;
   }
 
   // INT64 or DOUBLE?
   // For an integer bytes consumed past the sign should be just digits
-  // If we see '.' then `fractional_part_start` is not NULL
+  // If we see '.' then `fraction_part_start` is not NULL
   // If we see e/E then consumed span is > int_part_len (e + $digit)
-  // If both above are true then we have a DOUBLE
-  size_t consumed = (size_t)(pns.lastmatch - start) - (pns.negative ? 1 : 0);
+  // If either is present then we have a DOUBLE
+  size_t consumed = (size_t)(pns.lastmatch - start) - (pns.negative ? 1u : 0u);
   bool is_integer = (pns.fraction_part_start == NULL) && (consumed == pns.int_part_len);
 
   ffc_result r;
   if (is_integer) {
-    ffc_int_value v = {0};
-    r = ffc_parse_int_string(start, end, &v, FFC_INT_KIND_S64, opts, 10);
     out->kind = FFC_JSON_NUM_KIND_INT64;
-    if (r.outcome == FFC_OUTCOME_OK) {
-      out->value.i64 = v.s64;
+    r.ptr = pns.lastmatch;
+    if (pns.int_part_len <= 18) {
+      out->value.i64 = pns.negative ? -(int64_t)pns.mantissa : (int64_t)pns.mantissa;
+      r.outcome = FFC_OUTCOME_OK;
+    } else if (pns.int_part_len == 19) {
+      uint64_t max_mag = pns.negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+      if (pns.mantissa <= max_mag) {
+        out->value.i64 = pns.negative ? (int64_t)(0ULL - pns.mantissa) : (int64_t)pns.mantissa;
+        r.outcome = FFC_OUTCOME_OK;
+      } else {
+        r.outcome = FFC_OUTCOME_OUT_OF_RANGE;
+      }
+    } else {
+      r.outcome = FFC_OUTCOME_OUT_OF_RANGE;
     }
   } else {
     ffc_value v = {0};
@@ -3753,6 +3765,99 @@ ffc_result ffc_parse_json_number(const char *start, const char *end,
       out->value.f64 = v.d;
     }
   }
+  return r;
+}
+
+ffc_internal ffc_inline
+char const *ffc_skip_digits_swar(char const *p, char const *const pend) {
+  while (pend - p >= 8) {
+    if (!ffc_is_made_of_eight_digits_fast(ffc_read8_to_u64(p))) {
+      break;
+    }
+    p += 8;
+  }
+  if (pend - p >= 4) {
+    if (ffc_is_made_of_four_digits_fast(ffc_read4_to_u32(p))) {
+      p += 4;
+    }
+  }
+  while ((p != pend) && ffc_is_integer(*p)) {
+    ++p;
+  }
+  return p;
+}
+
+ffc_result ffc_validate_json_number(const char *start, const char *end) {
+  ffc_result r;
+  char const *p = start;
+
+  if (p == end) {
+    r.ptr = p;
+    r.outcome = FFC_OUTCOME_INVALID_INPUT;
+    return r;
+  }
+
+  if (*p == '-') {
+    ++p;
+    if ((p == end) || !ffc_is_integer(*p)) {
+      r.ptr = p;
+      r.outcome = FFC_OUTCOME_INVALID_INPUT;
+      return r;
+    }
+  } else if (!ffc_is_integer(*p)) {
+    r.ptr = p;
+    r.outcome = FFC_OUTCOME_INVALID_INPUT;
+    return r;
+  }
+
+  if (*p == '0') {
+    ++p;
+    if ((p != end) && ffc_is_integer(*p)) {
+      r.ptr = p - 1;
+      r.outcome = FFC_OUTCOME_INVALID_INPUT;
+      return r;
+    }
+  } else {
+    ++p;
+    if ((p != end) && ffc_is_integer(*p)) {
+      ++p;
+      p = ffc_skip_digits_swar(p, end);
+    }
+  }
+
+  if ((p != end) && (*p == '.')) {
+    ++p;
+    if ((p == end) || !ffc_is_integer(*p)) {
+      r.ptr = p;
+      r.outcome = FFC_OUTCOME_INVALID_INPUT;
+      return r;
+    }
+    ++p;
+    if ((p != end) && ffc_is_integer(*p)) {
+      ++p;
+      p = ffc_skip_digits_swar(p, end);
+    }
+  }
+
+  if ((p != end) && ((*p == 'e') || (*p == 'E'))) {
+    ++p;
+    if ((p != end) && ((*p == '-') || (*p == '+'))) {
+      ++p;
+    }
+    if ((p == end) || !ffc_is_integer(*p)) {
+      r.ptr = p;
+      r.outcome = FFC_OUTCOME_INVALID_INPUT;
+      return r;
+    }
+    ++p;
+    if ((p != end) && ffc_is_integer(*p)) {
+      ++p;
+      p = ffc_skip_digits_swar(p, end);
+    }
+  }
+
+  r.ptr = p;
+  r.outcome = FFC_OUTCOME_OK;
   return r;
 }
 
