@@ -18,6 +18,8 @@
 static int
 load(ErlNifEnv* env, void** priv, ERL_NIF_TERM info)
 {
+    jiffy_simd_init();
+
     jiffy_st* st = enif_alloc(sizeof(jiffy_st));
     if(st == NULL) {
         return 1;
