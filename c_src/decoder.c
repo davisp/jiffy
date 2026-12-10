@@ -476,18 +476,131 @@ parse:
     return 1;
 }
 
+static inline int
+dec_is_digit(unsigned char c)
+{
+    return (unsigned int)(c - '0') <= 9;
+}
+
+static inline int
+dec_is_int_delim(unsigned char c)
+{
+    return c == ',' || c == '}' || c == ']' ||
+           c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+// Validate RFC 8259 JSON number grammar in raw mode without float conversion:
+//   -? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?
+static inline int
+dec_validate_raw_number(const unsigned char* p, size_t len, size_t start,
+        size_t* out_end)
+{
+    size_t i = start;
+
+    if(i < len && p[i] == '-') {
+        i++;
+    }
+    if(i == len || !dec_is_digit(p[i])) {
+        *out_end = i;
+        return 0;
+    }
+    if(p[i] == '0') {
+        if(i + 1 < len && dec_is_digit(p[i + 1])) {
+            *out_end = i;
+            return 0;
+        }
+        i++;
+    } else {
+        do { i++; } while(i < len && dec_is_digit(p[i]));
+    }
+    if(i < len && p[i] == '.') {
+        i++;
+        if(i == len || !dec_is_digit(p[i])) {
+            *out_end = i;
+            return 0;
+        }
+        do { i++; } while(i < len && dec_is_digit(p[i]));
+    }
+    if(i < len && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if(i < len && (p[i] == '+' || p[i] == '-')) {
+            i++;
+        }
+        if(i == len || !dec_is_digit(p[i])) {
+            *out_end = i;
+            return 0;
+        }
+        do { i++; } while(i < len && dec_is_digit(p[i]));
+    }
+    *out_end = i;
+    return 1;
+}
+
 // In raw mode the number is only validated and value is not set
 static int
 dec_number(Decoder* d, ERL_NIF_TERM* value)
 {
-    // ffc validates, parses, and picks int-vs-double in a single call
     const unsigned char* JIFFY_RESTRICT p = d->p;
+    const size_t len = d->len;
     const size_t start = d->i;
-    const char* nstart = (const char*)&p[start];
-    const char* nend_max = (const char*)&p[d->len];
-
+    size_t idx = start;
+    uint64_t neg = 0;
+    const char* nstart;
+    const char* nend_max;
     ffc_json_number jn;
-    ffc_result r = ffc_parse_json_number(nstart, nend_max, &jn);
+    ffc_result r;
+
+    if(dec_is_raw(d)) {
+        return dec_validate_raw_number(p, len, start, &d->i);
+    }
+
+    if(idx < len && p[idx] == '-') {
+        neg = 1;
+        idx++;
+    }
+    if(idx < len) {
+        if(p[idx] == '0') {
+            idx++;
+            if(idx == len || dec_is_int_delim(p[idx])) {
+                d->i = idx;
+                *value = enif_make_int64(d->env, 0);
+                return 1;
+            }
+        } else if((unsigned int)(p[idx] - '1') <= 8) {
+            uint64_t acc = (uint64_t)(p[idx] - '0');
+            size_t fast_end;
+            idx++;
+            fast_end = (len - idx > 17) ? (idx + 17) : len;
+            while(idx < fast_end) {
+                unsigned int dval = (unsigned int)(p[idx] - '0');
+                if(dval > 9) {
+                    goto check_delim;
+                }
+                acc = acc * 10 + dval;
+                idx++;
+            }
+            if(JIFFY_UNLIKELY(idx < len && dec_is_digit(p[idx]))) {
+                acc = acc * 10 + (uint64_t)(p[idx] - '0');
+                idx++;
+                if(acc > 9223372036854775807ULL + neg) {
+                    goto slow_path;
+                }
+            }
+check_delim:
+            if(idx == len || dec_is_int_delim(p[idx])) {
+                int64_t sval = neg ? (int64_t)(~acc + 1ULL) : (int64_t)acc;
+                d->i = idx;
+                *value = enif_make_int64(d->env, sval);
+                return 1;
+            }
+        }
+    }
+
+slow_path:
+    // ffc validates, parses, and picks int-vs-double in a single call
+    nstart = (const char*)&p[start];
+    nend_max = (const char*)&p[len];
+    r = ffc_parse_json_number(nstart, nend_max, &jn);
 
     // After parsing r.ptr point to where parsing stops:
     //   OK - first byte past the number
@@ -497,10 +610,6 @@ dec_number(Decoder* d, ERL_NIF_TERM* value)
 
     if(r.outcome == FFC_OUTCOME_INVALID_INPUT) {
         return 0;
-    }
-
-    if(dec_is_raw(d)) {
-        return 1;
     }
 
     if(r.outcome == FFC_OUTCOME_OK) {
