@@ -2,6 +2,7 @@
 // See the LICENSE file for more information.
 
 #include <assert.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "jiffy.h"
@@ -392,50 +393,7 @@ enc_unknown(Encoder* e, ERL_NIF_TERM value) {
     return 1;
 }
 
-static inline int
-enc_special_character(Encoder* e, int val) {
-    switch(val) {
-        case '\"':
-        case '\\':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = val;
-            return 1;
-        case '\b':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'b';
-            return 1;
-        case '\f':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'f';
-            return 1;
-        case '\n':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'n';
-            return 1;
-        case '\r':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 'r';
-            return 1;
-        case '\t':
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = 't';
-            return 1;
-        case '/':
-            if(!e->escape_forward_slashes) {
-                return 0;
-            }
-            e->p[e->i++] = '\\';
-            e->p[e->i++] = '/';
-            return 1;
-        default:
-            if(val < 0x20) {
-                e->i += unicode_uescape(val, &(e->p[e->i]));
-                return 1;
-            }
-
-            return 0;
-    }
-}
+#define MAX_ESCAPE_LEN 12
 
 // ERL_NIF_UTF8 was added in NIF 2.17 (OTP 26). We detect it to know
 // if we can pass it to enif_get_atom()
@@ -444,82 +402,163 @@ enc_special_character(Encoder* e, int val) {
 #define JIFFY_ENIF_HAS_UTF8 1
 #endif
 
-static inline int
-enc_quoted(Encoder* e,
-           const unsigned char* JIFFY_RESTRICT data,
-           size_t size,
-           int latin1_only)
+// Compact 256-entry escape lookup table:
+//   0   : unescaped printable ASCII (0x20..0x7F except '"', '/', '\\')
+//   1   : control character < 0x20 requiring 6-byte \u00XX escape
+//   2   : non-ASCII byte >= 0x80
+//   3   : '/' (escaped as \/ only when e->escape_forward_slashes != 0)
+//   > 3 : second byte of unconditional 2-byte escape \X ('"', '\\', 'b', 'f', 'n', 'r', 't')
+static const unsigned char enc_escape_tab[256] = {
+    /* 0x00 */   1,   1,   1,   1,   1,   1,   1,   1, 'b', 't', 'n',   1, 'f', 'r',   1,   1,
+    /* 0x10 */   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,
+    /* 0x20 */   0,   0, '"',   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   3,
+    /* 0x30 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x40 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x50 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,'\\',   0,   0,   0,
+    /* 0x60 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x70 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    /* 0x80 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0x90 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xA0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xB0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xC0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xD0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xE0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,
+    /* 0xF0 */   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2
+};
+
+static inline size_t
+enc_scan_ascii_slashes(
+    const unsigned char* JIFFY_RESTRICT p, size_t len, size_t i)
 {
-    static const int MAX_ESCAPE_LEN = 12;
-    size_t i = 0;
-    size_t start;
-    size_t ulen;
-    int uval;
-    int esc_len;
-
-    if(!enc_ensure(e, size + MAX_ESCAPE_LEN + 1)) {
-        return 0;
+    while(i < len
+            && p[i] >= 0x20
+            && p[i] < 0x80
+            && p[i] != '\"'
+            && p[i] != '\\'
+            && p[i] != '/') {
+        i++;
     }
+    return i;
+}
 
-    e->p[e->i++] = '\"';
-
+static int
+enc_quoted_slow(Encoder* e,
+                const unsigned char* JIFFY_RESTRICT data,
+                size_t size,
+                size_t i,
+                int latin1_only)
+{
     while(i < size) {
-        if(!enc_ensure(e, MAX_ESCAPE_LEN)) {
-            return 0;
-        }
+        unsigned char c;
+        unsigned char esc;
 
-        if(JIFFY_UNLIKELY(enc_special_character(e, data[i]))) {
-            i++;
-        } else if(JIFFY_LIKELY(data[i] < 0x80)) {
-            // Scan ahead for plain ASCII chars that don't need escaping.
-            start = i;
-            i++;
-            if(e->escape_forward_slashes) {
-                while(i < size
-                        && data[i] >= 0x20
-                        && data[i] < 0x80
-                        && data[i] != '\"'
-                        && data[i] != '\\'
-                        && data[i] != '/') {
-                    i++;
-                }
-            } else {
-                i = jiffy_scan_ascii_string_body(data, size, i);
-            }
-            size_t run = i - start;
-            if(!enc_ensure(e, run)) {
+        if(JIFFY_UNLIKELY(e->cap - e->i <= (size_t)(MAX_ESCAPE_LEN + 1))) {
+            if(!enc_ensure(e, (size - i) + MAX_ESCAPE_LEN + 2)) {
                 return 0;
             }
-            memcpy(&(e->p[e->i]), &data[start], run);
-            e->i += run;
-        } else if(latin1_only) {
-            if(JIFFY_UNLIKELY(e->uescape)) {
-                e->i += unicode_uescape((int)data[i], &(e->p[e->i]));
+        }
+
+        c = data[i];
+        esc = enc_escape_tab[c];
+
+        if(esc > 3) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = esc;
+            e->i += 2;
+            i++;
+        } else if(esc == 1) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = 'u';
+            dst[2] = '0';
+            dst[3] = '0';
+            dst[4] = (unsigned char)hexdigits[c >> 4];
+            dst[5] = (unsigned char)hexdigits[c & 0x0F];
+            e->i += 6;
+            i++;
+        } else if(esc == 3 && e->escape_forward_slashes) {
+            unsigned char* dst = e->p + e->i;
+            dst[0] = '\\';
+            dst[1] = '/';
+            e->i += 2;
+            i++;
+        } else if(esc != 2) {
+            size_t end8 = (size - i < 8) ? size : (i + 8);
+            unsigned char* dst = e->p + e->i;
+            size_t k = i;
+            dst[0] = c;
+            k++;
+            if(!e->escape_forward_slashes) {
+                while(k < end8) {
+                    unsigned char ac = data[k];
+                    if(ac < 0x20 || ac >= 0x80 || ac == '\"' || ac == '\\') {
+                        break;
+                    }
+                    dst[k - i] = ac;
+                    k++;
+                }
             } else {
-                e->i += unicode_to_utf8((int)data[i], &(e->p[e->i]));
+                while(k < end8 && enc_escape_tab[data[k]] == 0) {
+                    dst[k - i] = data[k];
+                    k++;
+                }
             }
+            e->i += k - i;
+            i = k;
+            if(i < end8 || i == size) {
+                continue;
+            }
+            size_t start = i;
+            size_t run;
+            i = e->escape_forward_slashes
+                ? enc_scan_ascii_slashes(data, size, i)
+                : jiffy_scan_ascii_string_body(data, size, i);
+            run = i - start;
+            if(run > 0) {
+                if(JIFFY_UNLIKELY(e->cap - e->i < run + 1)) {
+                    if(!enc_ensure(e, (size - start) + MAX_ESCAPE_LEN + 2)) {
+                        return 0;
+                    }
+                }
+                memcpy(e->p + e->i, data + start, run);
+                e->i += run;
+            }
+        } else if(JIFFY_UNLIKELY(latin1_only)) {
+            int esc_len;
+            if(JIFFY_UNLIKELY(e->uescape)) {
+                esc_len = unicode_uescape((int)c, e->p + e->i);
+            } else {
+                esc_len = unicode_to_utf8((int)c, e->p + e->i);
+            }
+            if(JIFFY_UNLIKELY(esc_len < 0)) {
+                return 0;
+            }
+            e->i += (size_t)esc_len;
             i++;
         } else if(JIFFY_UNLIKELY(e->uescape)) {
-            ulen = utf8_validate((unsigned char*)&(data[i]), size - i);
+            size_t ulen = utf8_validate(data + i, size - i);
+            int uval;
+            int esc_len;
             if(JIFFY_UNLIKELY(ulen == 0)) {
                 return 0;
             }
-            uval = utf8_to_unicode((unsigned char*)&(data[i]), size - i);
-            if(uval < 0) {
+            uval = utf8_to_unicode((unsigned char*)(data + i), size - i);
+            if(JIFFY_UNLIKELY(uval < 0)) {
                 return 0;
             }
-            esc_len = unicode_uescape(uval, &(e->p[e->i]));
-            if(esc_len < 0) {
+            esc_len = unicode_uescape(uval, e->p + e->i);
+            if(JIFFY_UNLIKELY(esc_len < 0)) {
                 return 0;
             }
-            e->i += esc_len;
+            e->i += (size_t)esc_len;
             i += ulen;
         } else {
-            // Non-ASCII UTF-8 . Scan through the run first and then validate
-            // the whole thing, kinda how we do it for ASCII only.
-            start = i;
-            i++;
+            size_t start = i;
+            size_t run;
             if(e->escape_forward_slashes) {
+                i++;
                 while(i < size
                         && data[i] >= 0x20
                         && data[i] != '\"'
@@ -530,26 +569,60 @@ enc_quoted(Encoder* e,
             } else {
                 i = jiffy_scan_utf8_string_body(data, size, i);
             }
-            size_t run = i - start;
-            if(JIFFY_UNLIKELY(!utf8_validate_range(&data[start], run))) {
+            run = i - start;
+            if(JIFFY_UNLIKELY(!utf8_validate_range(data + start, run))) {
                 return 0;
             }
-            if(JIFFY_UNLIKELY(!enc_ensure(e, run))) {
-                return 0;
+            if(JIFFY_UNLIKELY(e->cap - e->i < run + 1)) {
+                if(!enc_ensure(e, (size - start) + MAX_ESCAPE_LEN + 2)) {
+                    return 0;
+                }
             }
-            memcpy(&(e->p[e->i]), &data[start], run);
+            memcpy(e->p + e->i, data + start, run);
             e->i += run;
         }
     }
 
-    if(!enc_ensure(e, 1)) {
-        return 0;
-    }
-
+    assert(e->i < e->cap);
     e->p[e->i++] = '\"';
     e->count++;
 
     return 1;
+}
+
+static inline int
+enc_quoted(Encoder* e,
+           const unsigned char* JIFFY_RESTRICT data,
+           size_t size,
+           int latin1_only)
+{
+    size_t i;
+
+    if(JIFFY_UNLIKELY(size > SIZE_MAX - (MAX_ESCAPE_LEN + 2))) {
+        return 0;
+    }
+
+    if(!enc_ensure(e, size + MAX_ESCAPE_LEN + 1)) {
+        return 0;
+    }
+
+    e->p[e->i++] = '\"';
+
+    i = e->escape_forward_slashes
+        ? enc_scan_ascii_slashes(data, size, 0)
+        : jiffy_scan_ascii_string_body(data, size, 0);
+    if(i > 0) {
+        memcpy(e->p + e->i, data, i);
+        e->i += i;
+    }
+
+    if(JIFFY_LIKELY(i == size)) {
+        e->p[e->i++] = '\"';
+        e->count++;
+        return 1;
+    }
+
+    return enc_quoted_slow(e, data, size, i, latin1_only);
 }
 
 static int
