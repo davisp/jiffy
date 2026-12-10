@@ -473,18 +473,10 @@ enc_quoted(Encoder* e,
         } else if(JIFFY_LIKELY(data[i] < 0x80)) {
             // Scan ahead for plain ASCII chars that don't need escaping.
             start = i;
-            i++;
             if(e->escape_forward_slashes) {
-                while(i < size
-                        && data[i] >= 0x20
-                        && data[i] < 0x80
-                        && data[i] != '\"'
-                        && data[i] != '\\'
-                        && data[i] != '/') {
-                    i++;
-                }
+                i = jiffy_scan_ascii_string_body_slashes(data, size, start);
             } else {
-                i = jiffy_scan_ascii_string_body(data, size, i);
+                i = jiffy_scan_ascii_string_body(data, size, start);
             }
             size_t run = i - start;
             if(!enc_ensure(e, run)) {
@@ -518,17 +510,10 @@ enc_quoted(Encoder* e,
             // Non-ASCII UTF-8 . Scan through the run first and then validate
             // the whole thing, kinda how we do it for ASCII only.
             start = i;
-            i++;
             if(e->escape_forward_slashes) {
-                while(i < size
-                        && data[i] >= 0x20
-                        && data[i] != '\"'
-                        && data[i] != '\\'
-                        && data[i] != '/') {
-                    i++;
-                }
+                i = jiffy_scan_utf8_string_body_slashes(data, size, start);
             } else {
-                i = jiffy_scan_utf8_string_body(data, size, i);
+                i = jiffy_scan_utf8_string_body(data, size, start);
             }
             size_t run = i - start;
             if(JIFFY_UNLIKELY(!utf8_validate_range(&data[start], run))) {

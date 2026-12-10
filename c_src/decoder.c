@@ -302,6 +302,11 @@ dec_string(Decoder* d, ERL_NIF_TERM* value)
     d->i++;
 
     st = d->i;
+    d->i = jiffy_scan_ascii_string_body(d->p, d->len, st);
+    if(JIFFY_LIKELY(d->i < d->len && d->p[d->i] == '\"')) {
+        d->i++;
+        goto parse;
+    }
 
     while(d->i < d->len) {
         if(d->p[d->i] < 0x20) {
@@ -371,9 +376,7 @@ dec_string(Decoder* d, ERL_NIF_TERM* value)
                     return 0;
             }
         } else if(d->p[d->i] < 0x80) {
-            // Scan ahead plain ASCII as an optimization. The first
-            // byte has already been checked, so start at i+1.
-            d->i = jiffy_scan_ascii_string_body(d->p, d->len, d->i + 1);
+            d->i = jiffy_scan_ascii_string_body(d->p, d->len, d->i);
         } else {
             ulen = utf8_validate(&(d->p[d->i]), d->len - d->i);
             if(ulen == 0) {
@@ -551,14 +554,7 @@ make_array(ErlNifEnv* env, ERL_NIF_TERM list)
 static inline size_t
 skip_whitespace(const unsigned char* JIFFY_RESTRICT p, size_t len, size_t i)
 {
-    while(i < len && (
-            p[i] == ' ' ||
-            p[i] == '\n' ||
-            p[i] == '\r' ||
-            p[i] == '\t')) {
-        i++;
-    }
-    return i;
+    return jiffy_skip_whitespace(p, len, i);
 }
 
 static ERL_NIF_TERM dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res,
