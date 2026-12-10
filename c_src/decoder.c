@@ -240,6 +240,37 @@ dec_raw_out(Decoder* d, ERL_NIF_TERM* value)
     d->raw_depth = 0;
 }
 
+static inline int
+dec_try_skip_raw_fast(Decoder* d, size_t rem_budget, ERL_NIF_TERM* value)
+{
+    size_t limit = (d->len - d->i > rem_budget) ? (d->i + rem_budget) : d->len;
+    size_t close_idx = 0;
+    int is_empty = 0;
+    ERL_NIF_TERM bin;
+    size_t raw_len;
+
+    if(!jiffy_skip_raw_container_fast(
+            d->p, d->len, d->i, limit, &close_idx, &is_empty)) {
+        return 0;
+    }
+    (void)is_empty;
+
+    raw_len = close_idx + 1 - d->i;
+    if(d->copy_strings) {
+        memcpy(
+                enif_make_new_binary(d->env, raw_len, &bin),
+                &(d->p[d->i]),
+                raw_len
+            );
+    } else {
+        bin = enif_make_sub_binary(d->env, d->arg, d->i, raw_len);
+    }
+
+    *value = enif_make_tuple2(d->env, d->atoms->atom_json, bin);
+    d->i = close_idx + 1;
+    return 1;
+}
+
 static inline ERL_NIF_TERM
 dec_add(Decoder* d, ERL_NIF_TERM value, ERL_NIF_TERM members)
 {
@@ -762,6 +793,10 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                         }
                         break;
                     case '{':
+                        if(JIFFY_UNLIKELY(dec_top(d) >= d->max_depth && !dec_is_raw(d)) &&
+                                dec_try_skip_raw_fast(d, yt - bytes_processed, &val)) {
+                            break;
+                        }
                         dec_raw_in(d);
                         if(!dec_push(d, st_object)) {
                             ret = dec_error(d, "insufficient_memory");
@@ -775,6 +810,10 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                         d->i++;
                         continue;
                     case '[':
+                        if(JIFFY_UNLIKELY(dec_top(d) >= d->max_depth && !dec_is_raw(d)) &&
+                                dec_try_skip_raw_fast(d, yt - bytes_processed, &val)) {
+                            break;
+                        }
                         dec_raw_in(d);
                         if(!dec_push(d, st_array)) {
                             ret = dec_error(d, "insufficient_memory");
