@@ -84,7 +84,7 @@ bump_used_reds(ErlNifEnv* env, size_t used, size_t bytes_per_red)
         if(pct_used > 100) {
             pct_used = 100;
         }
-        enif_consume_timeslice(env, pct_used);
+        enif_consume_timeslice(env, (int)pct_used);
     }
 }
 
@@ -96,7 +96,9 @@ ERL_NIF_TERM encode_iter(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 void dec_destroy(ErlNifEnv* env, void* obj);
 void enc_destroy(ErlNifEnv* env, void* obj);
 
-int make_object(ErlNifEnv* env, ERL_NIF_TERM pairs, ERL_NIF_TERM* out,
-        int ret_map, int dedupe_keys);
+int make_object_from_arrays(ErlNifEnv* env, ERL_NIF_TERM* keys,
+        ERL_NIF_TERM* vals, size_t count, ERL_NIF_TERM* out,
+        int ret_map, int dedupe_keys,
+        ErlNifUInt64* salt_cache, int* has_salt);
 
 #endif // Included JIFFY_H
