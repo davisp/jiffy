@@ -375,11 +375,15 @@ dec_string(Decoder* d, ERL_NIF_TERM* value)
             // byte has already been checked, so start at i+1.
             d->i = jiffy_scan_ascii_string_body(d->p, d->len, d->i + 1);
         } else {
-            ulen = utf8_validate(&(d->p[d->i]), d->len - d->i);
-            if(ulen == 0) {
+            size_t run_start = d->i;
+            size_t run_end = jiffy_scan_utf8_string_body(d->p, d->len, run_start);
+            size_t err_off = 0;
+            if(JIFFY_UNLIKELY(!utf8_validate_range_errpos(
+                    &(d->p[run_start]), run_end - run_start, &err_off))) {
+                d->i = run_start + err_off;
                 return 0;
             }
-            d->i += ulen;
+            d->i = run_end;
         }
     }
 
