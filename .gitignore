@@ -8,6 +8,7 @@
 *.d
 *.o
 *.so
+*.s
 _build
 compile_commands.json
 deps

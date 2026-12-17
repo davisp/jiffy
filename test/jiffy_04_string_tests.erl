@@ -103,6 +103,60 @@ unescape_boundary_test() ->
     ],
     ok.
 
+% A more thorough scan for bad bytes to test the "fancy"
+% auto-vectorized scanner. Property tests cover most of this but they
+% can't catch missed control bytes: the encoder and decoder use the same
+% scan, so a bad byte would still round-trip.
+%
+% We want bad bytes to appear in any position around the 2 16B
+% block while in the fast mask-matching mode.
+%
+% Add a tail of "b"s to make sure we're in the fast block scanning
+% part otherwise it drops to the slow byte-by-byte path.
+%
+% Bad byte are on both ends of the ascii ranges.
+%
+ascii_scan_error_position_test() ->
+    Tail = binary:copy(<<"b">>, 16),
+    [
+        begin
+            Prefix = binary:copy(<<"a">>, N),
+            Pos = N + 2,
+            Json = <<$", Prefix/binary, Bad, 0, Tail/binary, $">>,
+            % Check exact position of bad byte
+            ?assertError({Pos, invalid_string}, dec(Json))
+        end
+     || N <- lists:seq(1, 33), Bad <- [0, 16#1F, 16#80, 16#FF]
+    ],
+    ok.
+
+% Same idea but for the encoder: control bytes have to be escaped
+% wherever they land in the block.
+ascii_scan_encode_control_test() ->
+    Tail = binary:copy(<<"b">>, 16),
+    [
+        begin
+            Prefix = binary:copy(<<"a">>, N),
+            Json = <<$", Prefix/binary, Esc/binary, Tail/binary, $">>,
+            ?assertEqual(Json, enc(<<Prefix/binary, C, Tail/binary>>))
+        end
+     || N <- lists:seq(1, 33), {C, Esc} <- [{0, <<"\\u0000">>}, {16#1F, <<"\\u001F">>}]
+    ],
+    ok.
+
+% Start with a non-ascii char to get the encoder into the utf8 scan
+utf8_scan_encode_control_test() ->
+    Tail = binary:copy(<<"b">>, 16),
+    [
+        begin
+            Prefix = <<"é"/utf8, (binary:copy(<<"a">>, N))/binary>>,
+            Json = <<$", Prefix/binary, Esc/binary, Tail/binary, $">>,
+            ?assertEqual(Json, enc(<<Prefix/binary, C, Tail/binary>>))
+        end
+     || N <- lists:seq(0, 33), {C, Esc} <- [{0, <<"\\u0000">>}, {16#1F, <<"\\u001F">>}]
+    ],
+    ok.
+
 atom_key_test_() ->
     [
         ?_assertEqual(<<"{\"foo\":1}">>, enc({[{foo, 1}]})),
