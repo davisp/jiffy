@@ -2,6 +2,8 @@
 // See the LICENSE file for more information.
 
 #include <assert.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "jiffy.h"
@@ -97,7 +99,7 @@ static char* shifts[NUM_SHIFTS] = {
 static inline ERL_NIF_TERM
 termstack_save(ErlNifEnv* env, TermStack* stack)
 {
-    return enif_make_tuple_from_array(env, stack->elements, stack->top);
+    return enif_make_tuple_from_array(env, stack->elements, (unsigned int)stack->top);
 }
 
 static inline int
@@ -803,48 +805,205 @@ enc_comma(Encoder* e)
     return 1;
 }
 
-// Build an interleaved [k1, v1, k2, v2, ...] list from a map itertor. Then
-// encoder can stream the object out so we don't have to build a tuple and then
-// have to do an enif_get_tuple in the encode pass thus saving some allocations
-// and CPU resources.
-//
-static int
-enc_map_to_memberlist(ErlNifEnv* env, ERL_NIF_TERM map, ERL_NIF_TERM* out)
+#if defined(_MSC_VER) && !defined(__clang__)
+#define JIFFY_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define JIFFY_NOINLINE __attribute__((noinline))
+#else
+#define JIFFY_NOINLINE
+#endif
+
+// Segmented C stack of active ErlNifMapIterators.
+// Blocks are never relocated in memory once allocated so internal ERTS
+// iterator pointers remain pinned for their entire lifetime, and map nesting
+// up to depth 16 uses zero heap allocations.
+#define MAPITER_BLOCK_SIZE 16
+
+typedef struct MapIterBlock {
+    ErlNifMapIterator iters[MAPITER_BLOCK_SIZE];
+    size_t stack_pos[MAPITER_BLOCK_SIZE];
+    struct MapIterBlock* prev;
+} MapIterBlock;
+
+typedef struct {
+    MapIterBlock* curr_block;
+    size_t top_in_block;
+    size_t total_top;
+    MapIterBlock first_block;
+} MapIterStack;
+
+static inline void
+mapiter_init(MapIterStack* ms)
 {
-    ErlNifMapIterator iter;
-    size_t size;
+    ms->curr_block = &ms->first_block;
+    ms->first_block.prev = NULL;
+    ms->top_in_block = 0;
+    ms->total_top = 0;
+}
 
-    ERL_NIF_TERM list;
-    ERL_NIF_TERM key;
-    ERL_NIF_TERM val;
-
-    if(!enif_get_map_size(env, map, &size)) {
-        return 0;
+static inline ErlNifMapIterator*
+mapiter_alloc_slot(MapIterStack* ms)
+{
+    if(JIFFY_UNLIKELY(ms->top_in_block == MAPITER_BLOCK_SIZE)) {
+        MapIterBlock* blk = (MapIterBlock*) enif_alloc(sizeof(MapIterBlock));
+        if(!blk) {
+            return NULL;
+        }
+        blk->prev = ms->curr_block;
+        ms->curr_block = blk;
+        ms->top_in_block = 0;
     }
+    return &ms->curr_block->iters[ms->top_in_block];
+}
 
-    list = enif_make_list(env, 0);
+static inline void
+mapiter_commit_slot(MapIterStack* ms)
+{
+    assert(ms->top_in_block < MAPITER_BLOCK_SIZE);
+    ms->top_in_block++;
+    ms->total_top++;
+}
 
-    if(size == 0) {
-        *out = list;
-        return 1;
+static inline ErlNifMapIterator*
+mapiter_top(MapIterStack* ms)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    return &ms->curr_block->iters[ms->top_in_block - 1];
+}
+
+static inline void
+mapiter_set_top_pos(MapIterStack* ms, size_t stack_pos)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    ms->curr_block->stack_pos[ms->top_in_block - 1] = stack_pos;
+}
+
+static inline void
+mapiter_pop_destroy(ErlNifEnv* env, MapIterStack* ms)
+{
+    assert(ms->total_top > 0 && ms->top_in_block > 0);
+    ms->top_in_block--;
+    ms->total_top--;
+    enif_map_iterator_destroy(env, &ms->curr_block->iters[ms->top_in_block]);
+    if(JIFFY_UNLIKELY(ms->top_in_block == 0 && ms->curr_block != &ms->first_block)) {
+        MapIterBlock* old_blk = ms->curr_block;
+        ms->curr_block = old_blk->prev;
+        ms->top_in_block = MAPITER_BLOCK_SIZE;
+        enif_free(old_blk);
     }
+}
 
-    if(!enif_map_iterator_create(env, map, &iter, ERL_NIF_MAP_ITERATOR_HEAD)) {
-        return 0;
+static inline void
+mapiter_destroy_all(ErlNifEnv* env, MapIterStack* ms)
+{
+    if(JIFFY_LIKELY(ms->total_top == 0 && ms->curr_block == &ms->first_block)) {
+        return;
     }
+    if(JIFFY_UNLIKELY(ms->top_in_block == 0 && ms->curr_block != &ms->first_block)) {
+        MapIterBlock* empty_blk = ms->curr_block;
+        ms->curr_block = empty_blk->prev;
+        ms->top_in_block = (ms->total_top > 0) ? MAPITER_BLOCK_SIZE : 0;
+        enif_free(empty_blk);
+    }
+    while(ms->total_top > 0) {
+        mapiter_pop_destroy(env, ms);
+    }
+    assert(ms->curr_block == &ms->first_block && ms->top_in_block == 0);
+}
+
+// Materialize ONLY the remaining unencoded (key, val) pairs of an active C
+// ErlNifMapIterator into a forward-ordered [k_rem1, v_rem1, ...] Erlang list
+// when cooperative NIF yielding triggers.
+static int
+mapiter_materialize_one(ErlNifEnv* env, ErlNifMapIterator* iter, ERL_NIF_TERM* out)
+{
+    ERL_NIF_TERM inline_buf[128];
+    ERL_NIF_TERM* buf = inline_buf;
+    size_t cap = 128;
+    size_t len = 0;
 
     do {
-        if(!enif_map_iterator_get_pair(env, &iter, &key, &val)) {
-            enif_map_iterator_destroy(env, &iter);
+        ERL_NIF_TERM k;
+        ERL_NIF_TERM v;
+        if(!enif_map_iterator_get_pair(env, iter, &k, &v)) {
+            if(buf != inline_buf) {
+                enif_free(buf);
+            }
             return 0;
         }
-        list = enif_make_list_cell(env, val, list);
-        list = enif_make_list_cell(env, key, list);
-    } while(enif_map_iterator_next(env, &iter));
+        if(JIFFY_UNLIKELY(len + 2 > cap)) {
+            size_t new_cap;
+            ERL_NIF_TERM* new_buf;
+            if(cap > SIZE_MAX / (2 * sizeof(ERL_NIF_TERM))) {
+                if(buf != inline_buf) {
+                    enif_free(buf);
+                }
+                return 0;
+            }
+            new_cap = cap * 2;
+            if(buf == inline_buf) {
+                new_buf = (ERL_NIF_TERM*) enif_alloc(new_cap * sizeof(ERL_NIF_TERM));
+                if(new_buf) {
+                    memcpy(new_buf, inline_buf, len * sizeof(ERL_NIF_TERM));
+                }
+            } else {
+                new_buf = (ERL_NIF_TERM*) enif_realloc(buf, new_cap * sizeof(ERL_NIF_TERM));
+            }
+            if(!new_buf) {
+                if(buf != inline_buf) {
+                    enif_free(buf);
+                }
+                return 0;
+            }
+            buf = new_buf;
+            cap = new_cap;
+        }
+        buf[len++] = k;
+        buf[len++] = v;
+    } while(enif_map_iterator_prev(env, iter));
 
-    enif_map_iterator_destroy(env, &iter);
+    if(JIFFY_LIKELY(len <= (size_t)UINT_MAX)) {
+        *out = enif_make_list_from_array(env, buf, (unsigned int)len);
+    } else {
+        ERL_NIF_TERM list = enif_make_list(env, 0);
+        size_t idx = len;
+        while(idx > 0) {
+            idx--;
+            list = enif_make_list_cell(env, buf[idx], list);
+        }
+        *out = list;
+    }
 
-    *out = list;
+    if(buf != inline_buf) {
+        enif_free(buf);
+    }
+    return 1;
+}
+
+static JIFFY_NOINLINE int
+mapiter_materialize_all(ErlNifEnv* env, Encoder* e, MapIterStack* ms, TermStack* stack)
+{
+    (void)e;
+    while(ms->total_top > 0) {
+        size_t idx;
+        ErlNifMapIterator* iter;
+        size_t pos;
+        ERL_NIF_TERM rem_list;
+
+        assert(ms->top_in_block > 0);
+        idx = ms->top_in_block - 1;
+        iter = &ms->curr_block->iters[idx];
+        pos = ms->curr_block->stack_pos[idx];
+
+        assert(pos + 1 < stack->top);
+        assert(enif_is_identical(stack->elements[pos + 1], e->atoms->ref_map));
+
+        if(!mapiter_materialize_one(env, iter, &rem_list)) {
+            return 0;
+        }
+        stack->elements[pos] = rem_list;
+        mapiter_pop_destroy(env, ms);
+    }
     return 1;
 }
 
@@ -923,6 +1082,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         ERL_NIF_TERM iolist)
 {
     TermStack stack;
+    MapIterStack map_stack;
 
     ERL_NIF_TERM ret = 0;
 
@@ -949,10 +1109,14 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         return enif_make_badarg(env);
     }
 
+    mapiter_init(&map_stack);
+
     e->iolist = iolist;
 
     start = e->iosize + e->i;
 
+    const ERL_NIF_TERM empty_list = (res == 0) ? iolist : enif_make_list(env, 0);
+    const ERL_NIF_TERM active_iter_tok = e->atoms->ref_map;
     const size_t yt = yield_threshold(e->bytes_per_red);
 
     while(!termstack_is_empty(&stack)) {
@@ -961,6 +1125,17 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         if(bytes_processed >= yt) {
 
             assert(enif_is_list(env, e->iolist));
+
+            // ErlNifMapIterator is tied to the current NIF call's ErlNifEnv*.
+            // Materialize only remaining unencoded map pairs into [k, v, ...]
+            // lists on TermStack and destroy all C iterators before yielding.
+            if(JIFFY_UNLIKELY(map_stack.total_top > 0)) {
+                if(!mapiter_materialize_all(env, e, &map_stack, &stack)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+            }
+            assert(map_stack.total_top == 0 && map_stack.curr_block == &map_stack.first_block);
 
             if(res == 0) {
                 e = enc_to_resource(env, e, &res);
@@ -1037,21 +1212,40 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 
                 enc_push(e, &stack, curr, e->atoms->ref_array, item);
             } else {
-                // The only marker left is the one for maps, and those are
-                // encoded as [k1, v1, ...]
+                // Map continuation: `curr` is either `active_iter_tok`
+                // referencing the top C ErlNifMapIterator on map_stack,
+                // `empty_list` (close '}'), or a [k1, v1, ...] list
+                // materialized across a cooperative yield.
+                int update_iter_pos = 0;
                 curr = termstack_pop(&stack);
 
-                if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
+                if(JIFFY_LIKELY(curr == active_iter_tok)) {
+                    ErlNifMapIterator* iter = mapiter_top(&map_stack);
+
+                    if(!enif_map_iterator_get_pair(env, iter, &mkey, &mval)) {
+                        ret = enc_error(e, "internal_error");
+                        goto done;
+                    }
+                    if(enif_map_iterator_prev(env, iter)) {
+                        update_iter_pos = 1;
+                    } else {
+                        mapiter_pop_destroy(env, &map_stack);
+                        curr = empty_list;
+                    }
+                } else if(curr == empty_list) {
                     if(!enc_end_object(e)) {
                         ret = enc_error(e, "internal_error");
                         goto done;
                     }
                     continue;
+                } else {
+                    if(!enif_get_list_cell(env, curr, &mkey, &curr)
+                            || !enif_get_list_cell(env, curr, &mval, &curr)) {
+                        ret = enc_error(e, "internal_error");
+                        goto done;
+                    }
                 }
-                if(!enif_get_list_cell(env, curr, &mval, &curr)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
+
                 if(!enc_comma(e)) {
                     ret = enc_error(e, "internal_error");
                     goto done;
@@ -1065,6 +1259,9 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                     goto done;
                 }
 
+                if(update_iter_pos) {
+                    mapiter_set_top_pos(&map_stack, stack.top);
+                }
                 enc_push(e, &stack, curr, e->atoms->ref_map, mval);
             }
             continue;
@@ -1162,23 +1359,57 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 
             enc_push(e, &stack, curr, e->atoms->ref_object, tuple[1]);
         } else if(type == ERL_NIF_TERM_TYPE_MAP) {
-            // A map is encoded as a flat [k1, v1, ...] list
-            if(!enc_map_to_memberlist(env, curr, &curr)) {
+            size_t map_size;
+            ERL_NIF_TERM next_rest;
+            int update_iter_pos = 0;
+
+            if(!enif_get_map_size(env, curr, &map_size)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-            if(!enc_start_object(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-            if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
-                if(!enc_end_object(e)) {
+            if(map_size == 0) {
+                if(!enc_start_object(e) || !enc_end_object(e)) {
                     ret = enc_error(e, "internal_error");
                     goto done;
                 }
                 continue;
             }
-            if(!enif_get_list_cell(env, curr, &mval, &curr)) {
+            if(map_size == 1) {
+                ErlNifMapIterator one_iter;
+                int ok;
+                if(!enif_map_iterator_create(env, curr, &one_iter, ERL_NIF_MAP_ITERATOR_TAIL)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                ok = enif_map_iterator_get_pair(env, &one_iter, &mkey, &mval);
+                enif_map_iterator_destroy(env, &one_iter);
+                if(!ok) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                next_rest = empty_list;
+            } else {
+                ErlNifMapIterator* iter = mapiter_alloc_slot(&map_stack);
+                if(!iter || !enif_map_iterator_create(env, curr, iter, ERL_NIF_MAP_ITERATOR_TAIL)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                mapiter_commit_slot(&map_stack);
+
+                if(!enif_map_iterator_get_pair(env, iter, &mkey, &mval)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                if(JIFFY_LIKELY(enif_map_iterator_prev(env, iter))) {
+                    update_iter_pos = 1;
+                    next_rest = active_iter_tok;
+                } else {
+                    mapiter_pop_destroy(env, &map_stack);
+                    next_rest = empty_list;
+                }
+            }
+
+            if(!enc_start_object(e)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
@@ -1191,7 +1422,10 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 goto done;
             }
 
-            enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+            if(update_iter_pos) {
+                mapiter_set_top_pos(&map_stack, stack.top);
+            }
+            enc_push(e, &stack, next_rest, e->atoms->ref_map, mval);
         } else if(JIFFY_LIKELY(type == ERL_NIF_TERM_TYPE_LIST)) {
             if(!enc_start_array(e)) {
                 ret = enc_error(e, "internal_error");
@@ -1231,6 +1465,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 done:
     // Count the last term too
     bump_used_reds(env, (e->iosize + e->i) - start, e->bytes_per_red);
+    mapiter_destroy_all(env, &map_stack);
     termstack_destroy(&stack);
 
     return ret;
