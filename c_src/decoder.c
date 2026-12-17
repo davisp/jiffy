@@ -13,7 +13,7 @@
 #include "jiffy_utf8.h"
 
 #define STACK_SIZE_INC 64
-#define SHORT_RUN_SIZE 8
+#define STRING_SCRATCH_SIZE 4096
 
 // The decoding position is managed via a stack (st_data) which keeps track of
 // the container type and nesting (so it's either st_object or st_array), and
@@ -260,220 +260,375 @@ dec_is_empty(Decoder* d, ERL_NIF_TERM members)
     return enif_is_empty_list(d->env, members);
 }
 
-// Copy until the first backslash or len
-static inline size_t
-copy_to_escape(char* dst, const unsigned char* src, size_t len)
+static int
+scratch_grow(unsigned char** buf_p, const unsigned char* stack_buf,
+        size_t* cap_p, size_t used, size_t need, size_t max_rem)
 {
-    const unsigned char* esc;
-    size_t n = len < SHORT_RUN_SIZE ? len : SHORT_RUN_SIZE;
-    size_t i = 0;
+    size_t new_cap = (*cap_p) * 2;
+    while(new_cap < used + need) {
+        new_cap *= 2;
+    }
+    size_t max_possible = used + max_rem;
+    if(new_cap > max_possible && max_possible >= used + need) {
+        new_cap = max_possible;
+    }
 
-    // Escape often come a few bytes apart, so start byte by byte
-    while(i < n && src[i] != '\\') {
-        dst[i] = src[i];
-        i++;
+    unsigned char* next_buf;
+    if(*buf_p == stack_buf) {
+        next_buf = (unsigned char*) enif_alloc(new_cap);
+        if(next_buf != NULL && used > 0) {
+            memcpy(next_buf, stack_buf, used);
+        }
+    } else {
+        next_buf = (unsigned char*) enif_realloc(*buf_p, new_cap);
     }
-    if(i < SHORT_RUN_SIZE || i == len || src[i] == '\\') {
-        return i;
+
+    if(next_buf == NULL) {
+        return 0;
     }
-    // Press the fast-forward button: memchr and memcpy
-    esc = memchr(src + i, '\\', len - i);
-    n = esc == NULL ? len : (size_t) (esc - src);
-    memcpy(dst + i, src + i, n - i);
-    return n;
+
+    *buf_p = next_buf;
+    *cap_p = new_cap;
+    return 1;
+}
+
+static inline int
+dec_parse_uescape(const unsigned char* JIFFY_RESTRICT p, size_t len,
+        size_t* io_i, int* out_cp)
+{
+    size_t i = *io_i + 1;
+    if(JIFFY_UNLIKELY(i + 4 >= len)) {
+        *io_i = i;
+        return 0;
+    }
+    int hi = int_from_hex(&p[i]);
+    if(JIFFY_UNLIKELY(hi < 0)) {
+        *io_i = i;
+        return 0;
+    }
+    i += 4;
+    if(hi >= 0xD800 && hi < 0xDC00) {
+        if(JIFFY_UNLIKELY(i + 6 >= len)) {
+            *io_i = i;
+            return 0;
+        }
+        if(JIFFY_UNLIKELY(p[i++] != '\\')) {
+            *io_i = i;
+            return 0;
+        }
+        if(JIFFY_UNLIKELY(p[i++] != 'u')) {
+            *io_i = i;
+            return 0;
+        }
+        int lo = int_from_hex(&p[i]);
+        if(JIFFY_UNLIKELY(lo < 0)) {
+            *io_i = i;
+            return 0;
+        }
+        hi = unicode_from_pair(hi, lo);
+        if(JIFFY_UNLIKELY(hi < 0)) {
+            *io_i = i;
+            return 0;
+        }
+        i += 4;
+    } else if(JIFFY_UNLIKELY(hi >= 0xDC00 && hi <= 0xDFFF)) {
+        *io_i = i;
+        return 0;
+    }
+    *io_i = i;
+    *out_cp = hi;
+    return 1;
 }
 
 static int
-dec_string(Decoder* d, ERL_NIF_TERM* value)
+dec_string_unescape(Decoder* d, ERL_NIF_TERM* value, size_t st, size_t i)
 {
-    int has_escape = 0;
-    size_t num_escapes = 0;
-    size_t st;
-    size_t ulen;
-    size_t ui;
-    int hi;
-    int lo;
-    char* chrbuf;
-    size_t chrpos;
+    const unsigned char* JIFFY_RESTRICT p = d->p;
+    const size_t len = d->len;
+    unsigned char stack_buf[STRING_SCRATCH_SIZE];
+    unsigned char* out_buf = stack_buf;
+    size_t out_cap = STRING_SCRATCH_SIZE;
+    size_t out_len = i - st;
 
-    if(d->p[d->i] != '\"') {
-        return 0;
-    }
-    d->i++;
-
-    st = d->i;
-
-    while(d->i < d->len) {
-        if(d->p[d->i] < 0x20) {
+    if(JIFFY_UNLIKELY(out_len > out_cap)) {
+        if(!scratch_grow(&out_buf, stack_buf, &out_cap, 0, out_len, len - st)) {
+            d->i = i;
             return 0;
-        } else if(d->p[d->i] == '\"') {
-            d->i++;
-            goto parse;
-        } else if(d->p[d->i] == '\\') {
-            if(d->i+1 >= d->len) {
-                return 0;
+        }
+    }
+    if(out_len > 0) {
+        memcpy(out_buf, &p[st], out_len);
+    }
+
+    while(i < len) {
+        unsigned char c = p[i];
+        if(c == '\"') {
+            d->i = i + 1;
+            unsigned char* dst = enif_make_new_binary(d->env, out_len, value);
+            if(out_len > 0) {
+                memcpy(dst, out_buf, out_len);
             }
-            has_escape = 1;
-            num_escapes += 1;
-            d->i++;
-            switch(d->p[d->i]) {
+            if(JIFFY_UNLIKELY(out_buf != stack_buf)) {
+                enif_free(out_buf);
+            }
+            return 1;
+        }
+        if(c == '\\') {
+            if(JIFFY_UNLIKELY(i + 1 >= len)) {
+                goto str_err;
+            }
+            if(JIFFY_UNLIKELY(out_len + 4 > out_cap) &&
+                    !scratch_grow(&out_buf, stack_buf, &out_cap,
+                        out_len, 4, len - i)) {
+                goto str_err;
+            }
+            i++;
+            switch(p[i]) {
                 case '\"':
                 case '\\':
                 case '/':
+                    out_buf[out_len++] = p[i];
+                    i++;
+                    break;
                 case 'b':
+                    out_buf[out_len++] = '\b';
+                    i++;
+                    break;
                 case 'f':
+                    out_buf[out_len++] = '\f';
+                    i++;
+                    break;
                 case 'n':
+                    out_buf[out_len++] = '\n';
+                    i++;
+                    break;
                 case 'r':
+                    out_buf[out_len++] = '\r';
+                    i++;
+                    break;
                 case 't':
-                    d->i++;
+                    out_buf[out_len++] = '\t';
+                    i++;
                     break;
-                case 'u':
-                    hi = 0;
-                    lo = 0;
-                    d->i++;
-                    if(d->i + 4 >= d->len) {
-                        return 0;
+                case 'u': {
+                    int cp;
+                    int ulen;
+                    if(JIFFY_UNLIKELY(!dec_parse_uescape(p, len, &i, &cp))) {
+                        goto str_err;
                     }
-                    hi = int_from_hex(&(d->p[d->i]));
-                    if(hi < 0) {
-                        return 0;
-                    }
-                    d->i += 4;
-                    if(hi >= 0xD800 && hi < 0xDC00) {
-                        if(d->i + 6 >= d->len) {
-                            return 0;
-                        }
-                        if(d->p[d->i++] != '\\') {
-                            return 0;
-                        } else if(d->p[d->i++] != 'u') {
-                            return 0;
-                        }
-                        lo = int_from_hex(&(d->p[d->i]));
-                        if(lo < 0) {
-                            return 0;
-                        }
-                        hi = unicode_from_pair(hi, lo);
-                        if(hi < 0) {
-                            return 0;
-                        }
-                    }
-                    hi = utf8_len(hi);
-                    if(hi < 0) {
-                        return 0;
-                    }
-                    if(lo == 0) {
-                        num_escapes += 5 - hi;
-                    } else {
-                        num_escapes += 11 - hi;
-                    }
+                    ulen = unicode_to_utf8(cp, &out_buf[out_len]);
+                    assert(ulen > 0);
+                    out_len += (size_t)ulen;
                     break;
+                }
                 default:
-                    return 0;
+                    goto str_err;
             }
-        } else if(d->p[d->i] < 0x80) {
-            // Scan ahead plain ASCII as an optimization. The first
-            // byte has already been checked, so start at i+1.
-            d->i = jiffy_scan_ascii_string_body(d->p, d->len, d->i + 1);
-        } else {
-            ulen = utf8_validate(&(d->p[d->i]), d->len - d->i);
-            if(ulen == 0) {
-                return 0;
-            }
-            d->i += ulen;
-        }
-    }
-
-    // The goto above ensures that we only
-    // hit this when a string is not terminated
-    // correctly.
-    return 0;
-
-parse:
-    if(dec_is_raw(d)) {
-        // In raw mode validate only
-        return 1;
-    }
-
-    if(!has_escape && !d->copy_strings) {
-        *value = enif_make_sub_binary(d->env, d->arg, st, (d->i - st - 1));
-        return 1;
-    } else if(!has_escape) {
-        ulen = d->i - 1 - st;
-        chrbuf = (char*) enif_make_new_binary(d->env, ulen, value);
-        memcpy(chrbuf, &(d->p[st]), ulen);
-        return 1;
-    }
-
-    hi = 0;
-    lo = 0;
-
-    ulen = (d->i - 1) - st - num_escapes;
-    chrbuf = (char*) enif_make_new_binary(d->env, ulen, value);
-    chrpos = 0;
-    ui = st;
-    while(ui < d->i - 1) {
-        if(d->p[ui] != '\\') {
-            ulen = copy_to_escape(chrbuf + chrpos, d->p + ui, d->i - 1 - ui);
-            chrpos += ulen;
-            ui += ulen;
-            continue;
-        }
-        ui++;
-        switch(d->p[ui]) {
-            case '\"':
-            case '\\':
-            case '/':
-                chrbuf[chrpos++] = d->p[ui];
-                ui++;
-                break;
-            case 'b':
-                chrbuf[chrpos++] = '\b';
-                ui++;
-                break;
-            case 'f':
-                chrbuf[chrpos++] = '\f';
-                ui++;
-                break;
-            case 'n':
-                chrbuf[chrpos++] = '\n';
-                ui++;
-                break;
-            case 'r':
-                chrbuf[chrpos++] = '\r';
-                ui++;
-                break;
-            case 't':
-                chrbuf[chrpos++] = '\t';
-                ui++;
-                break;
-            case 'u':
-                ui++;
-                hi = int_from_hex(&(d->p[ui]));
-                if(hi < 0) {
-                    return 0;
-                }
-                if(hi >= 0xD800 && hi < 0xDC00) {
-                    lo = int_from_hex(&(d->p[ui+6]));
-                    if(lo < 0) {
-                        return 0;
+        } else if(JIFFY_UNLIKELY(c < 0x20)) {
+            goto str_err;
+        } else if(c < 0x80) {
+            if(JIFFY_LIKELY(out_len + 8 <= out_cap && i + 8 <= len)) {
+                size_t end8 = i + 8;
+                out_buf[out_len++] = c;
+                i++;
+                while(i < end8) {
+                    unsigned char ac = p[i];
+                    if(ac < 0x20 || ac >= 0x80 || ac == '\"' || ac == '\\') {
+                        break;
                     }
-                    hi = unicode_from_pair(hi, lo);
-                    ui += 10;
-                } else {
-                    ui += 4;
+                    out_buf[out_len++] = ac;
+                    i++;
                 }
-                hi = unicode_to_utf8(hi, (unsigned char*) chrbuf+chrpos);
-                if(hi < 0) {
-                    return 0;
+                if(i < end8) {
+                    continue;
                 }
-                chrpos += hi;
-                break;
-            default:
-                return 0;
+            }
+            size_t run_end = jiffy_scan_ascii_string_body(p, len, i);
+            size_t run_len = run_end - i;
+            if(run_len > 0) {
+                if(JIFFY_UNLIKELY(out_len + run_len > out_cap) &&
+                        !scratch_grow(&out_buf, stack_buf, &out_cap,
+                            out_len, run_len, len - i)) {
+                    goto str_err;
+                }
+                memcpy(&out_buf[out_len], &p[i], run_len);
+                out_len += run_len;
+                i = run_end;
+            }
+        } else {
+            size_t run_end = jiffy_scan_utf8_string_body(p, len, i);
+            size_t run_len = run_end - i;
+            size_t err_off = 0;
+            if(JIFFY_UNLIKELY(!utf8_validate_range_errpos(
+                    &p[i], run_len, &err_off))) {
+                i += err_off;
+                goto str_err;
+            }
+            if(JIFFY_UNLIKELY(out_len + run_len > out_cap) &&
+                    !scratch_grow(&out_buf, stack_buf, &out_cap,
+                        out_len, run_len, len - i)) {
+                goto str_err;
+            }
+            memcpy(&out_buf[out_len], &p[i], run_len);
+            out_len += run_len;
+            i = run_end;
         }
     }
 
-    return 1;
+str_err:
+    if(JIFFY_UNLIKELY(out_buf != stack_buf)) {
+        enif_free(out_buf);
+    }
+    d->i = i;
+    return 0;
+}
+
+static int
+dec_string_slow(Decoder* d, ERL_NIF_TERM* value, size_t st, size_t i)
+{
+    const unsigned char* JIFFY_RESTRICT p = d->p;
+    const size_t len = d->len;
+
+    // Phase 1: No escapes seen yet. Batch-scan and validate UTF-8 spans so
+    // unescaped UTF-8 strings remain zero-copy without allocating stack_buf.
+    while(i < len) {
+        unsigned char c = p[i];
+        if(c == '\"') {
+            d->i = i + 1;
+            if(dec_is_raw(d)) {
+                return 1;
+            }
+            size_t slen = i - st;
+            if(!d->copy_strings) {
+                *value = enif_make_sub_binary(d->env, d->arg, st, slen);
+            } else {
+                unsigned char* dst = enif_make_new_binary(d->env, slen, value);
+                if(slen > 0) {
+                    memcpy(dst, &p[st], slen);
+                }
+            }
+            return 1;
+        }
+        if(c == '\\') {
+            break;
+        }
+        if(JIFFY_UNLIKELY(c < 0x20)) {
+            d->i = i;
+            return 0;
+        }
+        if(c >= 0x80) {
+            size_t run_end = jiffy_scan_utf8_string_body(p, len, i);
+            size_t err_off = 0;
+            if(JIFFY_UNLIKELY(!utf8_validate_range_errpos(
+                    &p[i], run_end - i, &err_off))) {
+                d->i = i + err_off;
+                return 0;
+            }
+            i = run_end;
+        } else {
+            i = jiffy_scan_ascii_string_body(p, len, i);
+        }
+    }
+
+    if(JIFFY_UNLIKELY(i >= len)) {
+        d->i = i;
+        return 0;
+    }
+
+    // Phase 2A: Raw mode ({max_depth, N}) validates escapes and UTF-8 in place
+    // without touching the 4 KB scratch buffer.
+    if(dec_is_raw(d)) {
+        while(i < len) {
+            unsigned char c = p[i];
+            if(c == '\"') {
+                d->i = i + 1;
+                return 1;
+            }
+            if(c == '\\') {
+                if(JIFFY_UNLIKELY(i + 1 >= len)) {
+                    d->i = i;
+                    return 0;
+                }
+                i++;
+                switch(p[i]) {
+                    case '\"':
+                    case '\\':
+                    case '/':
+                    case 'b':
+                    case 'f':
+                    case 'n':
+                    case 'r':
+                    case 't':
+                        i++;
+                        break;
+                    case 'u': {
+                        int cp;
+                        if(JIFFY_UNLIKELY(!dec_parse_uescape(p, len, &i, &cp))) {
+                            d->i = i;
+                            return 0;
+                        }
+                        break;
+                    }
+                    default:
+                        d->i = i;
+                        return 0;
+                }
+            } else if(JIFFY_UNLIKELY(c < 0x20)) {
+                d->i = i;
+                return 0;
+            } else if(c < 0x80) {
+                i = jiffy_scan_ascii_string_body(p, len, i);
+            } else {
+                size_t run_end = jiffy_scan_utf8_string_body(p, len, i);
+                size_t err_off = 0;
+                if(JIFFY_UNLIKELY(!utf8_validate_range_errpos(
+                        &p[i], run_end - i, &err_off))) {
+                    d->i = i + err_off;
+                    return 0;
+                }
+                i = run_end;
+            }
+        }
+        d->i = i;
+        return 0;
+    }
+
+    return dec_string_unescape(d, value, st, i);
+}
+
+static inline int
+dec_string(Decoder* d, ERL_NIF_TERM* value)
+{
+    const unsigned char* JIFFY_RESTRICT p = d->p;
+    const size_t len = d->len;
+    size_t i = d->i;
+
+    if(JIFFY_UNLIKELY(p[i] != '\"')) {
+        return 0;
+    }
+    i++;
+    const size_t st = i;
+
+    i = jiffy_scan_ascii_string_body(p, len, st);
+
+    if(JIFFY_LIKELY(i < len && p[i] == '\"')) {
+        d->i = i + 1;
+        if(dec_is_raw(d)) {
+            return 1;
+        }
+        size_t slen = i - st;
+        if(!d->copy_strings) {
+            *value = enif_make_sub_binary(d->env, d->arg, st, slen);
+        } else {
+            unsigned char* dst = enif_make_new_binary(d->env, slen, value);
+            if(slen > 0) {
+                memcpy(dst, &p[st], slen);
+            }
+        }
+        return 1;
+    }
+
+    return dec_string_slow(d, value, st, i);
 }
 
 // In raw mode the number is only validated and value is not set

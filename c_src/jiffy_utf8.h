@@ -4,6 +4,8 @@
 #ifndef JIFFY_UTF8_H
 #define JIFFY_UTF8_H
 
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 static const unsigned char hexvals[256] = {
@@ -52,20 +54,16 @@ static const char hexdigits[16] = {
 static inline int
 int_from_hex(const unsigned char* p)
 {
-    unsigned char* h = (unsigned char*) p;
-    int ret;
+    unsigned int d0 = hexvals[p[0]];
+    unsigned int d1 = hexvals[p[1]];
+    unsigned int d2 = hexvals[p[2]];
+    unsigned int d3 = hexvals[p[3]];
 
-    if(hexvals[*(h+0)] == 255) return -1;
-    if(hexvals[*(h+1)] == 255) return -1;
-    if(hexvals[*(h+2)] == 255) return -1;
-    if(hexvals[*(h+3)] == 255) return -1;
+    if(JIFFY_UNLIKELY((d0 | d1 | d2 | d3) >= 16u)) {
+        return -1;
+    }
 
-    ret = (hexvals[*(h+0)] << 12)
-        + (hexvals[*(h+1)] << 8)
-        + (hexvals[*(h+2)] << 4)
-        + (hexvals[*(h+3)] << 0);
-
-    return ret;
+    return (int)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
 }
 
 static inline int
@@ -236,24 +234,54 @@ utf8_validate(const unsigned char* JIFFY_RESTRICT data, size_t size)
     return 4;
 }
 
-// Validate a whole range UTF-8 codepoints
+// Validate a range of UTF-8 codepoints, setting *err_offset (when non-NULL)
+// to the exact offending byte index on failure.
 static inline int
-utf8_validate_range(const unsigned char* data, size_t size)
+utf8_validate_range_errpos(
+    const unsigned char* data, size_t size, size_t* err_offset)
 {
     size_t i = 0;
+    while(i + 8 <= size) {
+        uint64_t word;
+        memcpy(&word, data + i, sizeof(word));
+        if((word & 0x8080808080808080ULL) == 0) {
+            i += 8;
+            continue;
+        }
+        while(data[i] < 0x80) {
+            i++;
+        }
+        size_t ulen = utf8_validate(data + i, size - i);
+        if(JIFFY_UNLIKELY(ulen == 0)) {
+            if(err_offset != NULL) {
+                *err_offset = i;
+            }
+            return 0;
+        }
+        i += ulen;
+    }
     while(i < size) {
         if(data[i] < 0x80) {
             i++;
-            // ASCII skip-through
             continue;
         }
-        size_t ulen = utf8_validate((unsigned char*)&data[i], size - i);
-        if(ulen == 0) {
+        size_t ulen = utf8_validate(data + i, size - i);
+        if(JIFFY_UNLIKELY(ulen == 0)) {
+            if(err_offset != NULL) {
+                *err_offset = i;
+            }
             return 0;
         }
         i += ulen;
     }
     return 1;
+}
+
+// Validate a whole range UTF-8 codepoints
+static inline int
+utf8_validate_range(const unsigned char* data, size_t size)
+{
+    return utf8_validate_range_errpos(data, size, NULL);
 }
 
 static inline int
