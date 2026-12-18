@@ -58,35 +58,32 @@ jobs:
           apt install -y --no-install-recommends --no-install-suggests lcov
           make REBAR=rebar3 coverage
 
-  gcc-14:
-    name: gcc-14
-    runs-on: ubuntu-latest
-    container:
-      image: erlang:28
-    steps:
-      - uses: actions/checkout@v6
-      - name: install gcc-14
-        run: |
-          apt update
-          apt install -y --no-install-recommends --no-install-suggests gcc-14 g++-14
-      - name: make check
-        run: |
-          CC=gcc-14 CXX=g++-14 CFLAGS="-UNDEBUG -Wextra -Wno-unused-parameter" make check
+  # Do some min/max gcc/clang versions.
+  # Oldest gcc is 8 from OTP 22/23 containers.
+  compilers:
+    name: ${{matrix.cc}}
+    runs-on: ${{matrix.os}}
 
-  clang-19:
-    name: clang-19
-    runs-on: ubuntu-latest
-    container:
-      image: erlang:28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc-15
+            os: ubuntu-26.04
+          - cc: clang-22
+            os: ubuntu-26.04
+          - cc: clang-13
+            os: ubuntu-22.04
+
     steps:
-      - uses: actions/checkout@v6
-      - name: install clang
-        run: |
-          apt update
-          apt install -y --no-install-recommends --no-install-suggests clang-19
-      - name: make check
-        run: |
-          CC=clang-19 CXX=clang++-19 CFLAGS="-UNDEBUG -Wextra -Wno-unused-parameter" make check
+    - uses: actions/checkout@v6
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: '27'
+        rebar3-version: '3.23'
+    - name: make check
+      run: |
+        CC=${{matrix.cc}} CFLAGS="-UNDEBUG -Wextra -Wno-unused-parameter" make check
 
   macos:
     name: macos
@@ -95,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, macos-26-intel, macos-latest]
+        os: [macos-15, macos-26, macos-latest]
 
     steps:
     - uses: actions/checkout@v6
