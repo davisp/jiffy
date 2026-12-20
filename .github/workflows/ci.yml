@@ -141,3 +141,19 @@ jobs:
             }
         }
         make check
+
+  # Let's have at least one big endian job. QEMU may make it run slow
+  s390x:
+    name: s390x
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+    - uses: actions/checkout@v6
+    - name: install qemu
+      run: |
+        docker run --privileged --rm tonistiigi/binfmt --install s390x
+    - name: make check
+      run: |
+        docker run --rm --platform linux/s390x -v "$PWD":/jiffy -w /jiffy alpine:3.25 \
+          sh -c 'apk add erlang28 erlang28-dev rebar3 gcc musl-dev make && CFLAGS="-UNDEBUG" make check'
