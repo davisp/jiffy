@@ -157,6 +157,34 @@ utf8_scan_encode_control_test() ->
     ],
     ok.
 
+% Test fast utf8 scan skips. It processes 8 bytes at a time. So add
+% various utf8 and invalid bytes at all possible positions across
+% positions + some tails. We should not skip over those chars no
+% matter where we land.
+utf8_scan_encode_ascii_skip_test() ->
+    Good = [<<"é"/utf8>>, <<"€"/utf8>>, <<"🚀"/utf8>>],
+    % Stray continuation, invalid byte and a lead and no continuation
+    Bad = [<<16#80>>, <<16#FF>>, <<16#C3>>],
+    [
+        begin
+            Pref = <<"é"/utf8, (binary:copy(<<"a">>, N))/binary>>,
+            Tail = binary:copy(<<"b">>, M),
+            [
+                begin
+                    Str = <<Pref/binary, G/binary, Tail/binary>>,
+                    ?assertEqual(<<$", Str/binary, $">>, enc(Str))
+                end
+             || G <- Good
+            ],
+            [
+                ?assertError({invalid_string, _}, enc(<<Pref/binary, B/binary, Tail/binary>>))
+             || B <- Bad
+            ]
+        end
+     || N <- lists:seq(0, 33), M <- [0, 1, 7, 8, 9, 16]
+    ],
+    ok.
+
 atom_key_test_() ->
     [
         ?_assertEqual(<<"{\"foo\":1}">>, enc({[{foo, 1}]})),
