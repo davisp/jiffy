@@ -4,6 +4,7 @@
 #ifndef JIFFY_UTF8_H
 #define JIFFY_UTF8_H
 
+#include <stdint.h>
 #include <string.h>
 
 static const unsigned char hexvals[256] = {
@@ -236,6 +237,26 @@ utf8_validate(const unsigned char* JIFFY_RESTRICT data, size_t size)
     return 4;
 }
 
+// Skip ASCII 8B at a time. Returns the first non-ASCII position.
+// This helps with text that may have a few accented characters but is
+// still mostly ASCII.
+static inline size_t
+utf8_skip_ascii(const unsigned char* data, size_t size, size_t i)
+{
+    while(size - i >= 8) {
+        uint64_t word;
+        memcpy(&word, &data[i], 8);
+        if(word & 0x8080808080808080ULL) {
+            break;
+        }
+        i += 8;
+    }
+    while(i < size && data[i] < 0x80) {
+        i++;
+    }
+    return i;
+}
+
 // Validate a whole range UTF-8 codepoints
 static inline int
 utf8_validate_range(const unsigned char* data, size_t size)
@@ -243,8 +264,7 @@ utf8_validate_range(const unsigned char* data, size_t size)
     size_t i = 0;
     while(i < size) {
         if(data[i] < 0x80) {
-            i++;
-            // ASCII skip-through
+            i = utf8_skip_ascii(data, size, i);
             continue;
         }
         size_t ulen = utf8_validate((unsigned char*)&data[i], size - i);
