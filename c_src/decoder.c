@@ -2,6 +2,7 @@
 // See the LICENSE file for more information.
 
 #include <assert.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,8 @@
 #include "jiffy_simd.h"
 #include "jiffy_utf8.h"
 
-#define STACK_SIZE_INC 64
+#define STACK_SIZE_INIT 64
+#define TERMS_SAVE_MAX 256
 #define SHORT_RUN_SIZE 8
 
 // The decoding position is managed via a stack (st_data) which keeps track of
@@ -29,6 +31,11 @@ enum {
     st_done,
     st_invalid
 } JsonState;
+
+typedef struct {
+    size_t          first; // where it starts in the term stack
+    char            type;
+} cont_t;
 
 typedef struct {
     ErlNifEnv*      env;
@@ -50,16 +57,23 @@ typedef struct {
     size_t          len;
 
     int             state;
-    char*           st_data;
+    cont_t*         st_data;
     size_t          st_size;
     size_t          st_top;
+
+    // open container bits, first ones could be saved on the heap
+    ERL_NIF_TERM*   t_data;
+    size_t          t_size;
+    size_t          t_top;
+    size_t          t_saved;
 
     size_t          max_depth;
     size_t          raw_depth;  // raw container depth
     size_t          raw_start;  // raw container offset in input
     int             raw_empty;  // raw container is empty
 
-    char            st_small[STACK_SIZE_INC];
+    cont_t          st_small[STACK_SIZE_INIT];
+    ERL_NIF_TERM    t_small[STACK_SIZE_INIT];
 } Decoder;
 
 static void
@@ -76,7 +90,9 @@ dec_setup(Decoder* d, jiffy_st* st)
     d->max_depth = SIZE_MAX;
 
     d->st_data = d->st_small;
-    d->st_size = STACK_SIZE_INC;
+    d->st_size = STACK_SIZE_INIT;
+    d->t_data = d->t_small;
+    d->t_size = STACK_SIZE_INIT;
 }
 
 // The decoder is on the C stack until it has to yield
@@ -91,8 +107,12 @@ dec_to_resource(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM* res)
     if(d->st_data == d->st_small) {
         r->st_data = r->st_small;
     }
-    // The stack belongs to the resource now
+    if(d->t_data == d->t_small) {
+        r->t_data = r->t_small;
+    }
+    // The stacks belong to the resource now
     d->st_data = d->st_small;
+    d->t_data = d->t_small;
 
     *res = enif_make_resource(env, r);
     enif_release_resource(r);
@@ -117,6 +137,9 @@ dec_destroy(ErlNifEnv* env, void* obj)
     if(d->st_data != d->st_small) {
         enif_free(d->st_data);
     }
+    if(d->t_data != d->t_small) {
+        enif_free(d->t_data);
+    }
 }
 
 static ERL_NIF_TERM
@@ -132,7 +155,7 @@ static inline char
 dec_curr(Decoder* d)
 {
     assert(d->st_top > 0);
-    return d->st_data[d->st_top - 1];
+    return d->st_data[d->st_top - 1].type;
 }
 
 static inline size_t
@@ -144,24 +167,28 @@ dec_top(Decoder* d)
 static int
 dec_grow(Decoder* d)
 {
-    size_t new_sz = d->st_size + STACK_SIZE_INC;
-    char* new_data;
+    size_t sz = d->st_size * 2;
+    cont_t* data;
 
-    if(d->st_data == d->st_small) {
-        new_data = (char*) enif_alloc(new_sz);
-        if(new_data != NULL) {
-            memcpy(new_data, d->st_small, d->st_size);
-        }
-    } else {
-        new_data = (char*) enif_realloc(d->st_data, new_sz);
-    }
-
-    if(new_data == NULL) {
+    if(sz > SIZE_MAX / sizeof(cont_t)) {
         return 0;
     }
 
-    d->st_data = new_data;
-    d->st_size = new_sz;
+    if(d->st_data == d->st_small) {
+        data = (cont_t*) enif_alloc(sz * sizeof(cont_t));
+        if(data != NULL) {
+            memcpy(data, d->st_small, sizeof(d->st_small));
+        }
+    } else {
+        data = (cont_t*) enif_realloc(d->st_data, sz * sizeof(cont_t));
+    }
+
+    if(data == NULL) {
+        return 0;
+    }
+
+    d->st_data = data;
+    d->st_size = sz;
     return 1;
 }
 
@@ -174,25 +201,18 @@ dec_push(Decoder* d, char val)
     }
 
     assert(d->st_top < d->st_size);
-    d->st_data[d->st_top++] = val;
+    d->st_data[d->st_top].first = d->t_saved + d->t_top;
+    d->st_data[d->st_top++].type = val;
     return 1;
 }
 
 static inline char
 dec_pop(Decoder* d) {
     if(d->st_top > 0) {
-        return d->st_data[--d->st_top];
+        return d->st_data[--d->st_top].type;
     }
 
     return st_invalid;
-}
-
-static void
-dec_pop_assert(Decoder* d, char val)
-{
-    char current = dec_pop(d);
-    assert(current == val && "popped invalid container.");
-    (void)current;
 }
 
 static inline int
@@ -213,6 +233,14 @@ dec_raw_in(Decoder* d)
     }
 }
 
+// Making a list cell first reserves room for more terms
+static inline unsigned char*
+dec_new_binary(Decoder* d, size_t len, ERL_NIF_TERM* out)
+{
+    enif_make_list_cell(d->env, d->null_term, d->null_term);
+    return enif_make_new_binary(d->env, len, out);
+}
+
 static void
 dec_raw_out(Decoder* d, ERL_NIF_TERM* value)
 {
@@ -228,7 +256,7 @@ dec_raw_out(Decoder* d, ERL_NIF_TERM* value)
     len = d->i + 1 - d->raw_start;
     if(d->copy_strings) {
         memcpy(
-                enif_make_new_binary(d->env, len, &bin),
+                dec_new_binary(d, len, &bin),
                 &(d->p[d->raw_start]),
                 len
             );
@@ -240,24 +268,127 @@ dec_raw_out(Decoder* d, ERL_NIF_TERM* value)
     d->raw_depth = 0;
 }
 
-static inline ERL_NIF_TERM
-dec_add(Decoder* d, ERL_NIF_TERM value, ERL_NIF_TERM members)
+// Reserve space for n more terms
+static int
+dec_reserve(Decoder* d, size_t n)
+{
+    size_t sz = d->t_size;
+    ERL_NIF_TERM* data;
+
+    while(sz - d->t_top < n) {
+        if(sz > UINT_MAX / sizeof(ERL_NIF_TERM) / 2) {
+            return 0;
+        }
+        sz *= 2;
+    }
+    if(sz == d->t_size) {
+        return 1;
+    }
+
+    if(d->t_data == d->t_small) {
+        data = (ERL_NIF_TERM*) enif_alloc(sz * sizeof(ERL_NIF_TERM));
+        if(data != NULL) {
+            memcpy(data, d->t_small, sizeof(d->t_small));
+        }
+    } else {
+        data = (ERL_NIF_TERM*) enif_realloc(d->t_data, sz * sizeof(ERL_NIF_TERM));
+    }
+
+    if(data == NULL) {
+        return 0;
+    }
+
+    d->t_data = data;
+    d->t_size = sz;
+    return 1;
+}
+
+// If we cannot grow the term stack return 0
+static inline int
+dec_add(Decoder* d, ERL_NIF_TERM value)
 {
     if(dec_is_raw(d)) {
         // In raw mode just note it's not empty
         d->raw_empty = 0;
-        return members;
+        return 1;
     }
-    return enif_make_list_cell(d->env, value, members);
+    if(JIFFY_UNLIKELY(d->t_top == d->t_size) && !dec_reserve(d, 1)) {
+        return 0;
+    }
+    d->t_data[d->t_top++] = value;
+    return 1;
 }
 
 static inline int
-dec_is_empty(Decoder* d, ERL_NIF_TERM members)
+dec_is_empty(Decoder* d)
 {
     if(dec_is_raw(d)) {
         return d->raw_empty;
     }
-    return enif_is_empty_list(d->env, members);
+    return d->st_top == 0 || d->st_data[d->st_top - 1].first == d->t_saved + d->t_top;
+}
+
+// Before yielding move terms to a tuples in a list on the heap (last one first)
+static ERL_NIF_TERM
+dec_save(Decoder* d, ERL_NIF_TERM saved)
+{
+    ERL_NIF_TERM tuple;
+    size_t n;
+
+    for(size_t i = 0; i < d->t_top; i += n) {
+        n = d->t_top - i < TERMS_SAVE_MAX ? d->t_top - i : TERMS_SAVE_MAX;
+        tuple = enif_make_tuple_from_array(d->env, d->t_data + i, n);
+        saved = enif_make_list_cell(d->env, tuple, saved);
+    }
+    d->t_saved += d->t_top;
+    d->t_top = 0;
+    return saved;
+}
+
+// Restore the saved terms back. Return 0 if no memory left for them.
+static int
+dec_restore(Decoder* d, size_t first, ERL_NIF_TERM* saved)
+{
+    const ERL_NIF_TERM* tuple;
+    ERL_NIF_TERM tail = *saved;
+    ERL_NIF_TERM head;
+    size_t n = 0;
+    int arity;
+
+    while(d->t_saved - n > first
+            && enif_get_list_cell(d->env, tail, &head, &tail)
+            && enif_get_tuple(d->env, head, &arity, &tuple)) {
+        n += arity;
+    }
+    if(!dec_reserve(d, n)) {
+        return 0;
+    }
+    memmove(d->t_data + n, d->t_data, d->t_top * sizeof(ERL_NIF_TERM));
+    d->t_top += n;
+    d->t_saved -= n;
+    while(n > 0
+            && enif_get_list_cell(d->env, *saved, &head, saved)
+            && enif_get_tuple(d->env, head, &arity, &tuple)) {
+        n -= arity;
+        memcpy(d->t_data + n, tuple, arity * sizeof(ERL_NIF_TERM));
+    }
+    return 1;
+}
+
+// Get members of container popped last off the term stack
+static inline ERL_NIF_TERM*
+dec_members(Decoder* d, ERL_NIF_TERM* saved, size_t* len)
+{
+    size_t first = d->st_data[d->st_top].first;
+
+    if(JIFFY_UNLIKELY(first < d->t_saved) && !dec_restore(d, first, saved)) {
+        return NULL;
+    }
+
+    first -= d->t_saved;
+    *len = d->t_top - first;
+    d->t_top = first;
+    return d->t_data + first;
 }
 
 // Copy until the first backslash or len
@@ -399,7 +530,7 @@ parse:
         return 1;
     } else if(!has_escape) {
         ulen = d->i - 1 - st;
-        chrbuf = (char*) enif_make_new_binary(d->env, ulen, value);
+        chrbuf = (char*) dec_new_binary(d, ulen, value);
         memcpy(chrbuf, &(d->p[st]), ulen);
         return 1;
     }
@@ -408,7 +539,7 @@ parse:
     lo = 0;
 
     ulen = (d->i - 1) - st - num_escapes;
-    chrbuf = (char*) enif_make_new_binary(d->env, ulen, value);
+    chrbuf = (char*) dec_new_binary(d, ulen, value);
     chrpos = 0;
     ui = st;
     while(ui < d->i - 1) {
@@ -523,29 +654,6 @@ dec_number(Decoder* d, ERL_NIF_TERM* value)
     return 1;
 }
 
-static ERL_NIF_TERM
-make_empty_object(ErlNifEnv* env, int ret_map)
-{
-    if(ret_map) {
-        return enif_make_new_map(env);
-    }
-
-    return enif_make_tuple1(env, enif_make_list(env, 0));
-}
-
-static inline ERL_NIF_TERM
-make_array(ErlNifEnv* env, ERL_NIF_TERM list)
-{
-    ERL_NIF_TERM ret;
-
-    // We accumulated in reverse so we can use this handy-dandy call
-    if(!enif_make_reverse_list(env, list, &ret)) {
-        return enif_make_list(env, 0);
-    }
-
-    return ret;
-}
-
 // Scan ahead and look for whitespace. This is used when we saw at least one
 // whitespace character and then expect to find more.
 static inline size_t
@@ -562,8 +670,7 @@ skip_whitespace(const unsigned char* JIFFY_RESTRICT p, size_t len, size_t i)
 }
 
 static ERL_NIF_TERM dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res,
-        ERL_NIF_TERM arg, ERL_NIF_TERM val, ERL_NIF_TERM objs,
-        ERL_NIF_TERM curr);
+        ERL_NIF_TERM arg, ERL_NIF_TERM val, ERL_NIF_TERM saved);
 
 ERL_NIF_TERM
 decode_init(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
@@ -610,11 +717,13 @@ decode_init(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
         }
     }
 
-    ret = dec_run(env, d, 0, argv[0], st->atom_error,
-            enif_make_list(env, 0), enif_make_list(env, 0));
+    ret = dec_run(env, d, 0, argv[0], st->atom_error, enif_make_list(env, 0));
 
     if(d->st_data != d->st_small) {
         enif_free(d->st_data);
+    }
+    if(d->t_data != d->t_small) {
+        enif_free(d->t_data);
     }
 
     return ret;
@@ -630,23 +739,24 @@ decode_iter(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
         return enif_make_badarg(env);
     }
 
-    return dec_run(env, (Decoder*) res, argv[1], argv[0],
-            argv[2], argv[3], argv[4]);
+    return dec_run(env, (Decoder*) res, argv[1], argv[0], argv[2], argv[3]);
 }
 
 // When decode is on the stack (before first yield) res is 0
 static ERL_NIF_TERM
 dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
-        ERL_NIF_TERM val, ERL_NIF_TERM objs, ERL_NIF_TERM curr)
+        ERL_NIF_TERM val, ERL_NIF_TERM saved)
 {
     ErlNifBinary bin;
 
     ERL_NIF_TERM trailer;
     ERL_NIF_TERM ret;
-    ERL_NIF_TERM tmp_argv[5];
+    ERL_NIF_TERM tmp_argv[4];
+    ERL_NIF_TERM* members;
 
     size_t start;
     size_t bytes_processed = 0;
+    size_t count;
 
     int state;
 
@@ -667,10 +777,10 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
         bytes_processed = d->i - start;
 
         if(bytes_processed >= yt) {
-            assert(enif_is_list(env, objs));
-            assert(enif_is_list(env, curr));
+            assert(enif_is_list(env, saved));
 
             d->state = state;
+            saved = dec_save(d, saved);
 
             if(res == 0) {
                 d = dec_to_resource(env, d, &res);
@@ -679,8 +789,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
             tmp_argv[0] = arg;
             tmp_argv[1] = res;
             tmp_argv[2] = val;
-            tmp_argv[3] = objs;
-            tmp_argv[4] = curr;
+            tmp_argv[3] = saved;
 
             bump_used_reds(env, bytes_processed, d->bytes_per_red);
 
@@ -689,7 +798,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                     "nif_decode_iter",
                     0,
                     decode_iter,
-                    5,
+                    4,
                     tmp_argv
                 );
         }
@@ -767,10 +876,6 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                             ret = dec_error(d, "insufficient_memory");
                             goto done;
                         }
-                        if(!dec_is_raw(d)) {
-                            objs = enif_make_list_cell(env, curr, objs);
-                            curr = enif_make_list(env, 0);
-                        }
                         state = st_key;
                         d->i++;
                         continue;
@@ -780,42 +885,27 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                             ret = dec_error(d, "insufficient_memory");
                             goto done;
                         }
-                        if(!dec_is_raw(d)) {
-                            objs = enif_make_list_cell(env, curr, objs);
-                            curr = enif_make_list(env, 0);
-                        }
                         d->i++;
                         continue;
                     case ']':
-                        if(!dec_is_empty(d, curr)) {
+                        if(!dec_is_empty(d)) {
                             ret = dec_error(d, "invalid_json");
                             goto done;
                         }
-                        if(dec_pop(d) != st_array) {
-                            ret = dec_error(d, "invalid_json");
-                            goto done;
-                        }
-                        if(dec_is_raw(d)) {
-                            dec_raw_out(d, &val);
-                        } else {
-                            val = curr; // curr is []
-                            if(!enif_get_list_cell(env, objs, &curr, &objs)) {
-                                ret = dec_error(d, "internal_error");
-                                goto done;
-                            }
-                        }
-                        d->i++;
-                        break;
+                        goto close_array;
                     default:
                         ret = dec_error(d, "invalid_json");
                         goto done;
                 }
+            got_value:
                 // Got a value: the result, or a member of the container
                 if(dec_top(d) == 0) {
                     state = st_done;
-                } else {
+                } else if(dec_add(d, val)) {
                     state = st_comma;
-                    curr = dec_add(d, val, curr);
+                } else {
+                    ret = dec_error(d, "insufficient_memory");
+                    goto done;
                 }
                 break;
 
@@ -832,32 +922,18 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                             ret = dec_error(d, "invalid_string");
                             goto done;
                         }
+                        if(!dec_add(d, val)) {
+                            ret = dec_error(d, "insufficient_memory");
+                            goto done;
+                        }
                         state = st_colon;
-                        curr = dec_add(d, val, curr);
                         break;
                     case '}':
-                        if(!dec_is_empty(d, curr)) {
+                        if(!dec_is_empty(d)) {
                             ret = dec_error(d, "invalid_json");
                             goto done;
                         }
-                        dec_pop_assert(d, st_object);
-                        if(dec_is_raw(d)) {
-                            dec_raw_out(d, &val);
-                        } else {
-                            val = make_empty_object(env, d->return_maps);
-                            if(!enif_get_list_cell(env, objs, &curr, &objs)) {
-                                ret = dec_error(d, "internal_error");
-                                goto done;
-                            }
-                        }
-                        if(dec_top(d) == 0) {
-                            state = st_done;
-                        } else {
-                            state = st_comma;
-                            curr = dec_add(d, val, curr);
-                        }
-                        d->i++;
-                        break;
+                        goto close_object;
                     default:
                         ret = dec_error(d, "invalid_json");
                         goto done;
@@ -905,6 +981,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                         d->i++;
                         break;
                     case '}':
+                    close_object:
                         if(dec_pop(d) != st_object) {
                             ret = dec_error(d, "invalid_json");
                             goto done;
@@ -912,25 +989,21 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                         if(dec_is_raw(d)) {
                             dec_raw_out(d, &val);
                         } else {
-                            if(!make_object(env, curr, &val,
+                            members = dec_members(d, &saved, &count);
+                            if(members == NULL) {
+                                ret = dec_error(d, "insufficient_memory");
+                                goto done;
+                            }
+                            if(!make_object(env, members, count, &val,
                                     d->return_maps, d->dedupe_keys)) {
                                 ret = dec_error(d, "internal_object_error");
                                 goto done;
                             }
-                            if(!enif_get_list_cell(env, objs, &curr, &objs)) {
-                                ret = dec_error(d, "internal_error");
-                                goto done;
-                            }
-                        }
-                        if(dec_top(d) > 0) {
-                            state = st_comma;
-                            curr = dec_add(d, val, curr);
-                        } else {
-                            state = st_done;
                         }
                         d->i++;
-                        break;
+                        goto got_value;
                     case ']':
+                    close_array:
                         if(dec_pop(d) != st_array) {
                             ret = dec_error(d, "invalid_json");
                             goto done;
@@ -938,20 +1011,16 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                         if(dec_is_raw(d)) {
                             dec_raw_out(d, &val);
                         } else {
-                            val = make_array(env, curr);
-                            if(!enif_get_list_cell(env, objs, &curr, &objs)) {
-                                ret = dec_error(d, "internal_error");
+                            members = dec_members(d, &saved, &count);
+                            if(members == NULL) {
+                                ret = dec_error(d, "insufficient_memory");
                                 goto done;
                             }
-                        }
-                        if(dec_top(d) > 0) {
-                            state = st_comma;
-                            curr = dec_add(d, val, curr);
-                        } else {
-                            state = st_done;
+                            val = enif_make_list_from_array(env, members,
+                                    (unsigned int) count);
                         }
                         d->i++;
-                        break;
+                        goto got_value;
                     default:
                         ret = dec_error(d, "invalid_json");
                         goto done;
