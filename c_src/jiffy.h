@@ -96,7 +96,7 @@ ERL_NIF_TERM encode_iter(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 void dec_destroy(ErlNifEnv* env, void* obj);
 void enc_destroy(ErlNifEnv* env, void* obj);
 
-int make_object(ErlNifEnv* env, ERL_NIF_TERM pairs, ERL_NIF_TERM* out,
-        int ret_map, int dedupe_keys);
+int make_object(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len,
+        ERL_NIF_TERM* out, int ret_map, int dedupe_keys);
 
 #endif // Included JIFFY_H

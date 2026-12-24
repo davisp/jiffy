@@ -93,6 +93,49 @@ decode_excessive_yield_test_() ->
             ?_assertEqual(Expected, dec(Data, [{bytes_per_iter, 1}]))}
     ].
 
+% Force yielding with a bunch of edge cases. During a yield get member
+% of open containers of the decoder's stack. Closing a container puts
+% its members back together.
+decode_yield_in_container_test_() ->
+    Pad = binary:copy(<<" ">>, 5000),
+    Dec = fun(Json, Opts) -> dec(iol2b(Json), [{bytes_per_red, 1} | Opts]) end,
+    Obj = [<<"{\"a\":1,\"b\":{\"c\":">>, Pad, <<"2},\"a\":3}">>],
+    TwoK = lists:seq(1, 2000),
+    ManyJson = [<<"[">>, lists:join(<<",">>, [i2b(I) || I <- TwoK]), <<"]">>],
+    [
+        {"string prefixd",
+            ?_assertEqual(Pad, Dec([<<"\"">>, Pad, <<"\" ">>], []))},
+        {"array",
+            ?_assertEqual(
+                [1, [2], [3, 4], 5],
+                Dec([<<"[1,[2],">>, Pad, <<"[3,">>, Pad, <<"4],5]">>], [])
+            )},
+        {"empty array",
+            ?_assertEqual([[]], Dec([<<"[[">>, Pad, <<"]]">>], []))},
+        {"bad array with a trailing comma",
+            ?_assertError({_, invalid_json}, Dec([<<"[1,">>, Pad, <<"]">>], []))},
+        {"map",
+            ?_assertEqual(
+                #{<<"a">> => 3, <<"b">> => #{<<"c">> => 2}},
+                Dec(Obj, [return_maps])
+            )},
+        {"proplist",
+            ?_assertEqual(
+                {[{<<"a">>, 1}, {<<"b">>, {[{<<"c">>, 2}]}}, {<<"a">>, 3}]},
+                Dec(Obj, [])
+            )},
+        {"dedupe_keys",
+            ?_assertEqual(
+                {[{<<"b">>, {[{<<"c">>, 2}]}}, {<<"a">>, 3}]},
+                Dec(Obj, [dedupe_keys])
+            )},
+        {"empty object",
+            ?_assertEqual([{[]}], Dec([<<"[{">>, Pad, <<"}]">>], []))},
+        {"bad object with trailing comma",
+            ?_assertError({_, invalid_json}, Dec([<<"{\"a\":1,">>, Pad, <<"}">>], []))},
+        {"tuple with more members a saved tuple max", ?_assertEqual(TwoK, Dec(ManyJson, []))}
+    ].
+
 encode_excessive_yield_test_() ->
     Data = lists:seq(1, 2000),
     [

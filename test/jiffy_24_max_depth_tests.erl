@@ -43,9 +43,9 @@ basic_test_() ->
         {(1 bsl 64) - 1, dec(?DOC)}
     ],
     [
-        {msg("max_depth ~b", [Depth]),
-            ?_assertEqual(Expect, dec(?DOC, [{max_depth, Depth}]))}
-     || {Depth, Expect} <- Cases
+        {msg("max_depth ~b ~p", [Depth, Opts]),
+            ?_assertEqual(Expect, dec(?DOC, [{max_depth, Depth} | Opts]))}
+     || {Depth, Expect} <- Cases, Opts <- [[], [copy_strings]]
     ].
 
 
