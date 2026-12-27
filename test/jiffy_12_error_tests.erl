@@ -11,7 +11,8 @@ enc_invalid_ejson_test_() ->
     Ref = make_ref(),
     {"invalid_ejson", [
         {"Basic", enc_error(Type, Ref, Ref)},
-        {"Nested", enc_error(Type, {Ref, Ref}, {Ref, Ref})}
+        {"Nested", enc_error(Type, {Ref, Ref}, {Ref, Ref})},
+        {"Bitstring", enc_error(Type, <<1:1>>, <<1:1>>)}
     ]}.
 
 
@@ -72,7 +73,8 @@ enc_invalid_object_member_key_test_() ->
         {"Bad string", enc_error(Type, <<143>>, {[{<<143>>, true}]})},
         {"Map", enc_error(Type, [1], #{[1] => true})},
         {"Basic", enc_error(Type, [1], {[{[1], true}]})},
-        {"Basic", enc_error(Type, {[{foo,bar}]}, {[{{[{foo,bar}]}, true}]})}
+        {"Basic", enc_error(Type, {[{foo,bar}]}, {[{{[{foo,bar}]}, true}]})},
+        {"Bitstring", enc_error(Type, <<1:1>>, {[{<<1:1>>, true}]})}
     ]}.
 
 
@@ -84,7 +86,10 @@ decode_bad_option_test_() ->
         {bytes_per_iter, not_an_int},
         {bytes_per_red, not_an_int},
         {some_other_opt, value},
-        {null_term, 123}
+        {null_term, 123},
+        {bytes_per_iter, 10, x},
+        {bytes_per_red, 10, x},
+        {null_term, null, x}
     ]].
 
 

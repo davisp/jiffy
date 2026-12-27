@@ -29,9 +29,19 @@ nested(N) -> [nested(N - 1)].
 encode_deep_pretty_test() ->
     %% Here we're trying to go deeper than NUM_SHIFTS=8 in enc_shift
     Deep = lists:foldl(fun(_, Acc) -> [Acc] end, 1, lists:seq(1, 12)),
-    Encoded = iolist_to_binary(jiffy:encode(Deep, [pretty])),
-    ?assert(is_binary(Encoded)),
-    ?assertEqual(Deep, jiffy:decode(Encoded)).
+    Line = fun(N, S) -> ["\n", lists:duplicate(2 * N, $\s), S] end,
+    Expected = [
+        "[", [Line(N, "[") || N <- lists:seq(1, 11)], Line(12, "1"),
+        [Line(N, "]") || N <- lists:seq(11, 0, -1)]
+    ],
+    ?assertEqual(iol2b(Expected), enc(Deep, [pretty])).
+
+
+encode_pretty_test() ->
+    Json = <<"[\n  {\n    \"a\" : 1,\n    \"b\" : 2\n  },\n  {\n    \"c\" : 3\n  }\n]">>,
+    Obj = {[{a, 1}, {b, 2}]},
+    ?assertEqual(Json, enc([Obj, {[{c, 3}]}], [pretty])),
+    ?assertEqual(Json, enc([Obj, #{c => 3}], [pretty])).
 
 
 gen(ok, {J, E}) ->
