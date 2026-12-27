@@ -30,7 +30,8 @@ null_test_() ->
 nil_test_() ->
     {"null", [
         {"Decode", ?_assertEqual(nil, dec(<<"null">>, [use_nil]))},
-        {"Encode", ?_assertEqual(<<"null">>, enc(nil, [use_nil]))}
+        {"Encode", ?_assertEqual(<<"null">>, enc(nil, [use_nil]))},
+        {"Encode other atom", ?_assertEqual(<<"\"foo\"">>, enc(foo, [use_nil]))}
     ]}.
 
 null_term_test_() ->

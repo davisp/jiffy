@@ -20,6 +20,13 @@ number_double_test_() ->
     [gen(floats, Case) || Case <- cases(floats)].
 
 
+% The encoder counts the digits first, so try both ends of each range
+number_powers_of_ten_test() ->
+    Pows = [list_to_integer([$1 | lists:duplicate(N, $0)]) || N <- lists:seq(1, 20)],
+    Ints = [S * (P - D) || P <- Pows, S <- [1, -1], D <- [0, 1]],
+    ?assertEqual(Ints, dec(enc(Ints))).
+
+
 gen(ok, {J, E}) ->
     gen(ok, {J, E, J});
 gen(ok, {J1, E, J2}) ->
@@ -193,6 +200,7 @@ cases(error) ->
         <<"1e+e">>,
         <<"1E3000">>,
         <<"0.1E30000">>,
+        <<(binary:copy(<<"1">>, 400))/binary, ".5">>,
         <<"1EA">>
     ];
 

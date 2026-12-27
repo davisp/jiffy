@@ -188,7 +188,8 @@ utf8_scan_encode_ascii_skip_test() ->
 atom_key_test_() ->
     [
         ?_assertEqual(<<"{\"foo\":1}">>, enc({[{foo, 1}]})),
-        ?_assertEqual(<<"{\"bar\":2}">>, enc({[{bar, 2}]}))
+        ?_assertEqual(<<"{\"bar\":2}">>, enc({[{bar, 2}]})),
+        ?_assertEqual(<<"{\"\":\"\"}">>, enc({[{'', ''}]}))
     ].
 
 
@@ -244,6 +245,7 @@ gen(utf8, {Case, Fixed}) ->
     Fixed2 = <<34, Fixed/binary, 34>>,
     {msg("UTF-8: ~s", [hex(Case)]), [
         ?_assertError({invalid_string, _}, enc(Case)),
+        ?_assertError({invalid_string, _}, enc(Case, [uescape])),
         ?_assertEqual(Fixed2, enc(Case, [force_utf8])),
         ?_assertError({_, invalid_string}, dec(Case2))
     ]};
@@ -296,6 +298,12 @@ cases(uescaped) ->
         {
             <<"\"\\uDBFF\\uDFFF\"">>,
             <<244, 143, 191, 191>>
+        },
+        % First/last chars of each length, and next to the surrogates
+        {
+            <<"\"\\u0080\\u07FF\\u0800\\uD7FF\\uE000\\uFFFF\\uD800\\uDC00\\uDBBF\\uDFFF\"">>,
+            <<16#80/utf8, 16#7FF/utf8, 16#800/utf8, 16#D7FF/utf8, 16#E000/utf8,
+                16#FFFF/utf8, 16#10000/utf8, 16#FFFFF/utf8>>
         }
     ];
 
@@ -319,12 +327,20 @@ cases(error) ->
         <<"\"\\u00\"">>,
         % Invalid hex digit in \u escape
         <<"\"\\uZZZZ\"">>,
+        <<"\"\\uZ000\"">>,
+        <<"\"\\u0Z00\"">>,
+        <<"\"\\u00Z0\"">>,
+        <<"\"\\u000Z\"">>,
         % Same story as \uD834\n but with more trailers to pass the length
         % guard and reach the '\u' check for the low surrogate. We're down in
         % the weeds, as it were.
         <<"\"\\uD834\\nabcdef\"">>,
         % \uD834\u<bad hex> low surrogate hex error
-        <<"\"\\uD834\\uZZZZ\"">>
+        <<"\"\\uD834\\uZZZZ\"">>,
+        % No high surogate. The second one is just below/above the low one
+        <<"\"\\uDC00\\uDC00\"">>,
+        <<"\"\\uD800\\uDBFF\"">>,
+        <<"\"\\uD800\\uE000\"">>
     ];
 
 cases(utf8) ->
@@ -332,6 +348,14 @@ cases(utf8) ->
         % Stray continuation byte
         {<<16#C2, 16#81, 16#80>>, <<16#C2, 16#81, 16#EF, 16#BF, 16#BD>>},
         {<<"foo", 16#80, "bar">>, <<"foo", 16#EF, 16#BF, 16#BD, "bar">>},
+
+        % Last byte not a continuation
+        {<<16#E2, 16#82, "a">>, <<16#EF, 16#BF, 16#BD, "a">>},
+        {<<16#F0, 16#9F, 16#98, "a">>, <<16#EF, 16#BF, 16#BD, "a">>},
+
+        % First surrogate and above the last character
+        {<<16#ED, 16#A0, 16#80>>, <<16#EF, 16#BF, 16#BD>>},
+        {<<16#F4, 16#90, 16#80, 16#80>>, <<16#EF, 16#BF, 16#BD>>},
 
         % Not enough extension bytes
         {<<16#C0>>, <<16#EF, 16#BF, 16#BD>>},
@@ -360,9 +384,11 @@ cases(utf8) ->
 
         {<<16#E0, 16#80, 16#80>>, <<"\\u0000">>},
         {<<16#E0, 16#90, 16#80>>, <<16#D0, 16#80>>},
+        {<<16#E0, 16#9F, 16#BF>>, <<16#DF, 16#BF>>},
 
         {<<16#F0, 16#80, 16#80, 16#80>>, <<"\\u0000">>},
         {<<16#F0, 16#88, 16#80, 16#80>>, <<16#E8, 16#80, 16#80>>},
+        {<<16#F0, 16#8F, 16#BF, 16#BD>>, <<16#EF, 16#BF, 16#BD>>},
 
         % UTF-8-like sequenecs of greater than 4 bytes
         % aren't valid and are replaced with a single
@@ -378,13 +404,20 @@ cases(bad_utf8_key) ->
         {
             {[{<<"foo", 16#80, "bar">>, true}]},
             {[{<<"foo", 16#EF, 16#BF, 16#BD, "bar">>, true}]}
+        },
+        {
+            {[{<<16#80>>, [1, <<16#80>>, #{a => <<16#80>>}]}]},
+            {[{<<16#FFFD/utf8>>,
+                [1, <<16#FFFD/utf8>>, {[{<<"a">>, <<16#FFFD/utf8>>}]}]}]}
         }
     ];
 
 cases(escaped_slashes) ->
     [
         {<<"\"\\/\"">>, <<"/">>},
-        {<<"\"foo\\/bar\\/baz\"">>, <<"foo/bar/baz">>}
+        {<<"\"foo\\/bar\\/baz\"">>, <<"foo/bar/baz">>},
+        {<<"\"a\\/\\n\\/\\\"\\/\\\\\\/", 16#E9/utf8, "\\/\"">>,
+            <<"a/\n/\"/\\/", 16#E9/utf8, "/">>}
     ].
 
 

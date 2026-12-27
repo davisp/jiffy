@@ -33,3 +33,9 @@ copy_strings_test_() ->
         EJson = jiffy:decode(Json, Opts),
         ?_assert(check_binaries(EJson))
     end, Cases)}.
+
+
+copy_strings_max_depth_test() ->
+    Json = <<" [\"", (binary:copy(<<"x">>, 100))/binary, "\"]">>,
+    {json, Raw} = jiffy:decode(Json, [copy_strings, {max_depth, 0}]),
+    ?assert(check_binaries(Raw)).
