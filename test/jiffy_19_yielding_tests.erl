@@ -44,11 +44,20 @@ encode_large_with_bytes_per_red_test() ->
     Encoded = enc(Data, [{bytes_per_red, 20}]),
     ?assertEqual(Data, dec(Encoded)).
 
+% Force yielding after every pair of a map
+encode_map_yield_test() ->
+    Pad = binary:copy(<<"a">>, 4100),
+    Map = maps:from_list([
+        {<<I, Pad/binary>>, <<Pad/binary, I>>} || I <- lists:seq(1, 100)
+    ]),
+    Expect = enc(Map, [{bytes_per_red, 1000}]),
+    ?assertEqual(Expect, enc(Map, [{bytes_per_red, 1}])).
+
 % Nested object but a large binary at the bottom. We want the yield to fire
-% while the term stack holds a large (> SMALL_TERMSTACK_SIZE) entries. Then
+% while the term stack holds a large (> TERMSTACK_SIZE) entries. Then
 % small byte_per_red to force yielding.
 encode_deep_nesting_yield_test() ->
-    Depth = 12,
+    Depth = 200,
     Big = binary:copy(<<"a">>, 10000),
     Seq = lists:seq(1, Depth),
     Nested = lists:foldl(fun(_, Acc) -> {[{<<"k">>, Acc}]} end, Big, Seq),

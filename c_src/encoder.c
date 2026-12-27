@@ -24,7 +24,7 @@
 
 #define MIN(X, Y) ((X) < (Y) ? (X) : (Y))
 
-#define SMALL_TERMSTACK_SIZE 16
+#define TERMSTACK_SIZE 256
 
 // The first chunk of output is a buffer on stack to allow faster encoding
 // of small json objects. We'll allocate the resource on the demand only if
@@ -42,11 +42,10 @@ do {                                \
 } while(0)
 
 typedef struct {
-    ERL_NIF_TERM* elements;
-    size_t size;
+    ErlNifEnv* env;
+    ERL_NIF_TERM saved;
     size_t top;
-
-    ERL_NIF_TERM __default_elements[SMALL_TERMSTACK_SIZE];
+    ERL_NIF_TERM elements[TERMSTACK_SIZE];
 } TermStack;
 
 typedef struct {
@@ -61,7 +60,6 @@ typedef struct {
     int             escape_forward_slashes;
 
     int             shiftcnt;
-    int             count;
 
     size_t          iosize;
     ERL_NIF_TERM    iolist;
@@ -75,7 +73,7 @@ typedef struct {
     size_t          i;
     size_t          cap;
 
-    int             top_is_value;
+    int             is_first;       // no comma before the next member
 } Encoder;
 
 
@@ -94,98 +92,52 @@ static char* shifts[NUM_SHIFTS] = {
 };
 
 
-static inline ERL_NIF_TERM
-termstack_save(ErlNifEnv* env, TermStack* stack)
+// Save lowest n terms to a tuple in a list on the heap
+static ERL_NIF_TERM
+termstack_save(TermStack* stack, size_t n)
 {
-    return enif_make_tuple_from_array(env, stack->elements, stack->top);
+    ERL_NIF_TERM tup = enif_make_tuple_from_array(stack->env, stack->elements, n);
+    stack->saved = enif_make_list_cell(stack->env, tup, stack->saved);
+    stack->top -= n;
+    memmove(stack->elements, stack->elements + n, stack->top * sizeof(ERL_NIF_TERM));
+    return stack->saved;
 }
 
-static inline int
-termstack_restore(ErlNifEnv* env, ERL_NIF_TERM from, TermStack* stack)
+// Restore last saved tuple back to the stack. Return 0 if we don't have anything.
+static int
+termstack_restore(TermStack* stack)
 {
-    const ERL_NIF_TERM* elements;
+    const ERL_NIF_TERM* tup;
+    ERL_NIF_TERM head;
     int arity;
 
-    if(enif_get_tuple(env, from, &arity, &elements)) {
-        assert(arity > 0 && "Erlang bug: enif_get_tuple returned a negative arity");
-
-        stack->top = arity;
-
-        if(arity <= SMALL_TERMSTACK_SIZE) {
-            stack->elements = &stack->__default_elements[0];
-            stack->size = SMALL_TERMSTACK_SIZE;
-        } else {
-            size_t size = SMALL_TERMSTACK_SIZE;
-            while(size < stack->top) {
-                size *= 2;
-            }
-            stack->size = size;
-            stack->elements = enif_alloc(size * sizeof(ERL_NIF_TERM));
-
-            if(!stack->elements) {
-                return 0;
-            }
-        }
-
-        memcpy(stack->elements, elements, arity * sizeof(ERL_NIF_TERM));
-        return 1;
+    if(!enif_get_list_cell(stack->env, stack->saved, &head, &stack->saved)
+            || !enif_get_tuple(stack->env, head, &arity, &tup)) {
+        return 0;
     }
-
-    return 0;
-}
-
-static inline void
-termstack_destroy(TermStack* stack)
-{
-    if(stack->elements != &stack->__default_elements[0]) {
-        enif_free(stack->elements);
-    }
+    memcpy(stack->elements, tup, arity * sizeof(ERL_NIF_TERM));
+    stack->top = arity;
+    return 1;
 }
 
 static inline void
 termstack_push(TermStack* stack, ERL_NIF_TERM term)
 {
-
-    if(stack->top == stack->size) {
-        size_t new_size = stack->size * 2;
-        size_t num_bytes = new_size * sizeof(ERL_NIF_TERM);
-
-        if (stack->elements == &stack->__default_elements[0]) {
-            ERL_NIF_TERM* elems = enif_alloc(num_bytes);
-            memcpy(elems, stack->elements, SMALL_TERMSTACK_SIZE * sizeof(ERL_NIF_TERM));
-            stack->elements = elems;
-        } else {
-            stack->elements = enif_realloc(stack->elements, num_bytes);
-        }
-
-        stack->size = new_size;
+    // move half of full stack, or next pop puts it all back
+    if(stack->top == TERMSTACK_SIZE) {
+        termstack_save(stack, TERMSTACK_SIZE / 2);
     }
-
-    assert(stack->top < stack->size);
     stack->elements[stack->top++] = term;
 }
 
 static inline ERL_NIF_TERM
 termstack_pop(TermStack* stack)
 {
-    assert(stack->top > 0 && stack->top <= stack->size);
+    if(stack->top == 0) {
+        termstack_restore(stack);
+    }
+    assert(stack->top > 0);
     return stack->elements[--stack->top];
-}
-
-static inline int
-termstack_is_empty(TermStack* stack)
-{
-    return stack->top == 0;
-}
-
-static inline void
-enc_push(Encoder* e, TermStack* stack,
-         ERL_NIF_TERM rest, ERL_NIF_TERM marker, ERL_NIF_TERM value)
-{
-    termstack_push(stack, rest);
-    termstack_push(stack, marker);
-    termstack_push(stack, value);
-    e->top_is_value = 1;
 }
 
 static void
@@ -196,7 +148,6 @@ enc_setup(Encoder* e, jiffy_st* st, unsigned char* buf, size_t size)
     e->atoms = st;
     e->bytes_per_red = DEFAULT_BYTES_PER_REDUCTION;
     e->chunk_size = BIN_INC_SIZE;
-    e->top_is_value = 1;
 
     e->have_buffer = BUF_STACK;
     e->p = buf;
@@ -355,7 +306,6 @@ enc_literal(Encoder* e, const char* literal, size_t len)
 
     memcpy(&(e->p[e->i]), literal, len);
     e->i += len;
-    e->count++;
     return 1;
 }
 
@@ -547,7 +497,6 @@ enc_quoted(Encoder* e,
     }
 
     e->p[e->i++] = '\"';
-    e->count++;
 
     return 1;
 }
@@ -675,7 +624,6 @@ enc_long(Encoder* e, ErlNifSInt64 val)
     }
 
     e->i += i64ToAsciiTable(&(e->p[e->i]), val);
-    e->count++;
 
     return 1;
 }
@@ -691,7 +639,6 @@ enc_double(Encoder* e, double val)
     if(val == 0.0) val = 0.0;
 
     e->i += d2s_buffered_n(val, (char*)&(e->p[e->i]));
-    e->count++;
     return 1;
 }
 
@@ -751,7 +698,7 @@ enc_shift(Encoder* e) {
 static inline int
 enc_start_object(Encoder* e)
 {
-    e->count++;
+    e->is_first = 1;
     e->shiftcnt++;
     if(!enc_char(e, '{'))
         return 0;
@@ -762,6 +709,7 @@ enc_start_object(Encoder* e)
 static inline int
 enc_end_object(Encoder* e)
 {
+    e->is_first = 0;
     e->shiftcnt--;
     MAYBE_PRETTY(e);
     return enc_char(e, '}');
@@ -770,7 +718,7 @@ enc_end_object(Encoder* e)
 static inline int
 enc_start_array(Encoder* e)
 {
-    e->count++;
+    e->is_first = 1;
     e->shiftcnt++;
     if(!enc_char(e, '['))
         return 0;
@@ -781,6 +729,7 @@ enc_start_array(Encoder* e)
 static inline int
 enc_end_array(Encoder* e)
 {
+    e->is_first = 0;
     e->shiftcnt--;
     MAYBE_PRETTY(e);
     return enc_char(e, ']');
@@ -797,54 +746,41 @@ enc_colon(Encoder* e)
 static inline int
 enc_comma(Encoder* e)
 {
+    if(e->is_first) {
+        e->is_first = 0;
+        return 1;
+    }
     if(!enc_char(e, ','))
         return 0;
     MAYBE_PRETTY(e);
     return 1;
 }
 
-// Build an interleaved [k1, v1, k2, v2, ...] list from a map itertor. Then
-// encoder can stream the object out so we don't have to build a tuple and then
-// have to do an enif_get_tuple in the encode pass thus saving some allocations
-// and CPU resources.
-//
+// Push map KVs to the term stack: value, key and marker
 static int
-enc_map_to_memberlist(ErlNifEnv* env, ERL_NIF_TERM map, ERL_NIF_TERM* out)
+enc_push_map(Encoder* e, TermStack* stack, ERL_NIF_TERM map)
 {
+    ErlNifEnv* env = e->env;
     ErlNifMapIterator iter;
-    size_t size;
-
-    ERL_NIF_TERM list;
     ERL_NIF_TERM key;
     ERL_NIF_TERM val;
-
-    if(!enif_get_map_size(env, map, &size)) {
-        return 0;
-    }
-
-    list = enif_make_list(env, 0);
-
-    if(size == 0) {
-        *out = list;
-        return 1;
-    }
 
     if(!enif_map_iterator_create(env, map, &iter, ERL_NIF_MAP_ITERATOR_HEAD)) {
         return 0;
     }
 
-    do {
-        if(!enif_map_iterator_get_pair(env, &iter, &key, &val)) {
-            enif_map_iterator_destroy(env, &iter);
-            return 0;
-        }
-        list = enif_make_list_cell(env, val, list);
-        list = enif_make_list_cell(env, key, list);
-    } while(enif_map_iterator_next(env, &iter));
+    // end the object after all the pairs (ex. end of a proplist)
+    termstack_push(stack, enif_make_list(env, 0));
+    termstack_push(stack, e->atoms->ref_object);
+
+    while(enif_map_iterator_get_pair(env, &iter, &key, &val)) {
+        termstack_push(stack, val);
+        termstack_push(stack, key);
+        termstack_push(stack, e->atoms->ref_map);
+        enif_map_iterator_next(env, &iter);
+    }
 
     enif_map_iterator_destroy(env, &iter);
-
-    *out = list;
     return 1;
 }
 
@@ -894,8 +830,7 @@ encode_init(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
         }
     }
 
-    ret = enc_run(env, e, 0, enif_make_tuple1(env, argv[0]),
-            enif_make_list(env, 0));
+    ret = enc_run(env, e, 0, argv[0], enif_make_list(env, 0));
 
     if(e->have_buffer == BUF_BIN) {
         enif_release_binary(&e->buffer);
@@ -928,8 +863,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 
     ERL_NIF_TERM curr;
     ERL_NIF_TERM item;
-    ERL_NIF_TERM mkey;
-    ERL_NIF_TERM mval;
+    ERL_NIF_TERM marker;
     const ERL_NIF_TERM* tuple;
     ERL_NIF_TERM tmp_argv[3];
     int arity;
@@ -945,17 +879,23 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
         return enif_make_badarg(env);
     }
 
-    if(!termstack_restore(env, terms, &stack)) {
-        return enif_make_badarg(env);
-    }
-
+    stack.env = env;
+    stack.saved = terms;
+    stack.top = 0;
     e->iolist = iolist;
 
     start = e->iosize + e->i;
 
     const size_t yt = yield_threshold(e->bytes_per_red);
 
-    while(!termstack_is_empty(&stack)) {
+    // First call gets the term right away. Other calls get the saved ones
+    if(res == 0) {
+        stack.saved = enif_make_list(env, 0);
+        curr = terms;
+        goto value;
+    }
+
+    while(stack.top > 0 || termstack_restore(&stack)) {
         bytes_processed = (e->iosize + e->i) - start;
 
         if(bytes_processed >= yt) {
@@ -967,10 +907,9 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
             }
 
             tmp_argv[0] = res;
-            tmp_argv[1] = termstack_save(env, &stack);
+            tmp_argv[1] = termstack_save(&stack, stack.top);
             tmp_argv[2] = e->iolist;
 
-            termstack_destroy(&stack);
             bump_used_reds(env, bytes_processed, e->bytes_per_red);
 
             return enif_schedule_nif(
@@ -984,95 +923,73 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 
         }
 
+        // The members which are left, or the key of a map pair
+        marker = termstack_pop(&stack);
         curr = termstack_pop(&stack);
 
-        if(!e->top_is_value) {
-            // A marker. We got an object or array then
-            if(enif_is_identical(curr, e->atoms->ref_object)) {
-                curr = termstack_pop(&stack);
-
-                if(!enif_get_list_cell(env, curr, &item, &curr)) {
-                    if(!enc_end_object(e)) {
-                        ret = enc_error(e, "internal_error");
-                        goto done;
-                    }
-                    continue;
-                }
-                if(!enif_get_tuple(env, item, &arity, &tuple)) {
-                    ret = enc_obj_error(e, "invalid_object_member", item);
-                    goto done;
-                }
-                if(arity != 2) {
-                    ret = enc_obj_error(e, "invalid_object_member_arity", item);
-                    goto done;
-                }
-                if(!enc_comma(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_object_key(env, e, tuple[0])) {
-                    ret = enc_obj_error(e, "invalid_object_member_key", tuple[0]);
-                    goto done;
-                }
-                if(!enc_colon(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-
-                enc_push(e, &stack, curr, e->atoms->ref_object, tuple[1]);
-            } else if(enif_is_identical(curr, e->atoms->ref_array)) {
-                curr = termstack_pop(&stack);
-
-                if(!enif_get_list_cell(env, curr, &item, &curr)) {
-                    if(!enc_end_array(e)) {
-                        ret = enc_error(e, "internal_error");
-                        goto done;
-                    }
-                    continue;
-                }
-                if(!enc_comma(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-
-                enc_push(e, &stack, curr, e->atoms->ref_array, item);
-            } else {
-                // The only marker left is the one for maps, and those are
-                // encoded as [k1, v1, ...]
-                curr = termstack_pop(&stack);
-
-                if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
-                    if(!enc_end_object(e)) {
-                        ret = enc_error(e, "internal_error");
-                        goto done;
-                    }
-                    continue;
-                }
-                if(!enif_get_list_cell(env, curr, &mval, &curr)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_comma(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                if(!enc_object_key(env, e, mkey)) {
-                    ret = enc_obj_error(e, "invalid_object_member_key", mkey);
-                    goto done;
-                }
-                if(!enc_colon(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-
-                enc_push(e, &stack, curr, e->atoms->ref_map, mval);
+        if(marker == e->atoms->ref_map) {
+            if(!enc_comma(e)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
             }
-            continue;
+            if(!enc_object_key(env, e, curr)) {
+                ret = enc_obj_error(e, "invalid_object_member_key", curr);
+                goto done;
+            }
+            if(!enc_colon(e)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
+            }
+            curr = termstack_pop(&stack);
+        } else if(marker == e->atoms->ref_object) {
+            if(!enif_get_list_cell(env, curr, &item, &curr)) {
+                if(!enc_end_object(e)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                continue;
+            }
+            if(!enif_get_tuple(env, item, &arity, &tuple)) {
+                ret = enc_obj_error(e, "invalid_object_member", item);
+                goto done;
+            }
+            if(arity != 2) {
+                ret = enc_obj_error(e, "invalid_object_member_arity", item);
+                goto done;
+            }
+            if(!enc_comma(e)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
+            }
+            if(!enc_object_key(env, e, tuple[0])) {
+                ret = enc_obj_error(e, "invalid_object_member_key", tuple[0]);
+                goto done;
+            }
+            if(!enc_colon(e)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
+            }
+            termstack_push(&stack, curr);
+            termstack_push(&stack, marker);
+            curr = tuple[1];
+        } else {
+            if(!enif_get_list_cell(env, curr, &item, &curr)) {
+                if(!enc_end_array(e)) {
+                    ret = enc_error(e, "internal_error");
+                    goto done;
+                }
+                continue;
+            }
+            if(!enc_comma(e)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
+            }
+            termstack_push(&stack, curr);
+            termstack_push(&stack, marker);
+            curr = item;
         }
 
-        // After a value we have a marker unless the value is an object or array with items
-        e->top_is_value = 0;
-
+    value:
         type = enif_term_type(env, curr);
 
         if(type == ERL_NIF_TERM_TYPE_ATOM) {
@@ -1136,77 +1053,20 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-            if(!enif_get_list_cell(env, tuple[0], &item, &curr)) {
-                if(!enc_end_object(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                continue;
-            }
-            if(!enif_get_tuple(env, item, &arity, &tuple)) {
-                ret = enc_obj_error(e, "invalid_object_member", item);
-                goto done;
-            }
-            if(arity != 2) {
-                ret = enc_obj_error(e, "invalid_object_member_arity", item);
-                goto done;
-            }
-            if(!enc_object_key(env, e, tuple[0])) {
-                ret = enc_obj_error(e, "invalid_object_member_key", tuple[0]);
-                goto done;
-            }
-            if(!enc_colon(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-
-            enc_push(e, &stack, curr, e->atoms->ref_object, tuple[1]);
+            termstack_push(&stack, tuple[0]);
+            termstack_push(&stack, e->atoms->ref_object);
         } else if(type == ERL_NIF_TERM_TYPE_MAP) {
-            // A map is encoded as a flat [k1, v1, ...] list
-            if(!enc_map_to_memberlist(env, curr, &curr)) {
+            if(!enc_start_object(e) || !enc_push_map(e, &stack, curr)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-            if(!enc_start_object(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-            if(!enif_get_list_cell(env, curr, &mkey, &curr)) {
-                if(!enc_end_object(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                continue;
-            }
-            if(!enif_get_list_cell(env, curr, &mval, &curr)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-            if(!enc_object_key(env, e, mkey)) {
-                ret = enc_obj_error(e, "invalid_object_member_key", mkey);
-                goto done;
-            }
-            if(!enc_colon(e)) {
-                ret = enc_error(e, "internal_error");
-                goto done;
-            }
-
-            enc_push(e, &stack, curr, e->atoms->ref_map, mval);
         } else if(JIFFY_LIKELY(type == ERL_NIF_TERM_TYPE_LIST)) {
             if(!enc_start_array(e)) {
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-
-            if(!enif_get_list_cell(env, curr, &item, &curr)) {
-                if(!enc_end_array(e)) {
-                    ret = enc_error(e, "internal_error");
-                    goto done;
-                }
-                continue;
-            }
-
-            enc_push(e, &stack, curr, e->atoms->ref_array, item);
+            termstack_push(&stack, curr);
+            termstack_push(&stack, e->atoms->ref_array);
         } else {
             if(!enc_unknown(e, curr)) {
                 ret = enc_error(e, "internal_error");
@@ -1231,7 +1091,6 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
 done:
     // Count the last term too
     bump_used_reds(env, (e->iosize + e->i) - start, e->bytes_per_red);
-    termstack_destroy(&stack);
 
     return ret;
 }
