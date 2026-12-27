@@ -118,6 +118,7 @@ round_trip(Json, Expected, Opts) ->
     Decoded = dec(Json, Opts),
     ?assertEqual(Expected, Decoded),
     Json1 = enc(Decoded),
+    ?assertEqual(Json1, enc(Decoded, [{bytes_per_red, 1}])),
     Decoded1 = dec(Json1, Opts),
     ?assertEqual(Expected, Decoded1).
 

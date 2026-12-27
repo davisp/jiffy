@@ -70,6 +70,7 @@ enc_invalid_object_member_key_test_() ->
     Type = invalid_object_member_key,
     {"invalid_object_member_key", [
         {"Bad string", enc_error(Type, <<143>>, {[{<<143>>, true}]})},
+        {"Map", enc_error(Type, [1], #{[1] => true})},
         {"Basic", enc_error(Type, [1], {[{[1], true}]})},
         {"Basic", enc_error(Type, {[{foo,bar}]}, {[{{[{foo,bar}]}, true}]})}
     ]}.
