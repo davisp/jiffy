@@ -71,6 +71,47 @@ ht_insert(ErlNifEnv* env, ht_slot* table, unsigned int mask,  ERL_NIF_TERM key, 
 }
 
 
+// Erlang/OTP sort keys for small maps but that's kinda slow (the
+// comparison is). So we'll give a boost by presorting them a bit.  We
+// just look at their first 8 bytes. If the first 4 keys are ordered
+// we also skip this exercise altogether.
+static void
+presort_keys(ErlNifEnv* env, ERL_NIF_TERM* keys, ERL_NIF_TERM* vals,
+    unsigned int count)
+{
+    ErlNifUInt64 prefixes[JIFFY_MAP_SMALL_MAP_LIMIT];
+    ErlNifBinary bin;
+    int in_order = 1;
+
+    for(unsigned int i = 0; i < count; i++) {
+        ERL_NIF_TERM key = keys[i];
+        ERL_NIF_TERM val = vals[i];
+        ErlNifUInt64 prefix = 0;
+        unsigned int j;
+
+        if(!enif_inspect_binary(env, key, &bin)) {
+            return;
+        }
+        for(j = 0; j < 8; j++) {
+            prefix = (prefix << 8) | (j < bin.size ? bin.data[j] : 0);
+        }
+        for(j = i; j > 0 && prefix < prefixes[j - 1]; j--) {
+            prefixes[j] = prefixes[j - 1];
+            keys[j] = keys[j - 1];
+            vals[j] = vals[j - 1];
+            in_order = 0;
+        }
+        prefixes[j] = prefix;
+        keys[j] = key;
+        vals[j] = val;
+
+        if(i == 3 && in_order) {
+            return;
+        }
+    }
+}
+
+
 static int
 make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
 {
@@ -103,6 +144,10 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
     // With OTP issue #10975 we know enif_make_map_from_arrays works for
     // small maps (<=32 keys), so we can safely use it and not dedup first.
     if(count <= JIFFY_MAP_SMALL_MAP_LIMIT) {
+        // Maps with up to 5 keys gain nothing
+        if(count > 5) {
+            presort_keys(env, keys, vals, count);
+        }
         rv = enif_make_map_from_arrays(env, keys, vals, count, &ret);
         if(rv) {
             *out = ret;

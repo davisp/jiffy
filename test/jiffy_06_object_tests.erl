@@ -91,14 +91,14 @@ large_object_maps_test_() ->
                 {Json, Expected} = large_obj_kvs(KVs),
                 round_trip(Json, Expected, Opts)
             end},
-        {"25 keys",
+        {"32 keys",
             fun() ->
-                {Json, Expected} = large_obj(25),
+                {Json, Expected} = large_obj(32),
                 round_trip(Json, Expected, Opts)
             end},
-        {"100 keys",
+        {"33 keys",
             fun() ->
-                {Json, Expected} = large_obj(100),
+                {Json, Expected} = large_obj(33),
                 round_trip(Json, Expected, Opts)
             end},
         {"1000 keys",
