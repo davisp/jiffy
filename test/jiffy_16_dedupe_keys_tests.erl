@@ -71,6 +71,11 @@ dedupe_keys_test_() ->
             {[{<<"bar">>, 1}, {<<"foo">>, 2}, {<<"baz">>, 3}, {<<"foo">>, 4}]},
             {[{<<"bar">>, 1}, {<<"baz">>, 3}, {<<"foo">>, 4}]}
         },
+        % Long keys are hashed in another way than short ones
+        {
+            {[{<<"a_key_of_more_than_16_bytes">>, 1}, {<<"foo">>, 2}, {<<"a_key_of_more_than_16_bytes">>, 3}]},
+            {[{<<"foo">>, 2}, {<<"a_key_of_more_than_16_bytes">>, 3}]}
+        },
         % Multiple repeats are handled
         {
             {[{<<"foo">>, 1}, {<<"foo">>, 2}, {<<"foo">>, 3}]},
@@ -88,13 +93,13 @@ dedupe_keys_test_() ->
         },
         % Embedded NULL bytes are handled
         {
-            {[{<<"foo\\u0000bar">>, 1}, {<<"foo\\u0000baz">>, 2}]},
-            {[{<<"foo\\u0000bar">>, 1}, {<<"foo\\u0000baz">>, 2}]}
+            {[{<<"foo", 0, "bar">>, 1}, {<<"foo", 0, "baz">>, 2}]},
+            {[{<<"foo", 0, "bar">>, 1}, {<<"foo", 0, "baz">>, 2}]}
         },
         % Can dedupe with embedded NULL bytes
         {
-            {[{<<"foo\\u0000bar">>, 1}, {<<"foo\\u0000bar">>, 2}]},
-            {[{<<"foo\\u0000bar">>, 2}]}
+            {[{<<"foo", 0, "bar">>, 1}, {<<"foo", 0, "bar">>, 2}]},
+            {[{<<"foo", 0, "bar">>, 2}]}
         }
     ],
     {"Test dedupe_keys", lists:map(fun({Data, Result}) ->

@@ -23,7 +23,7 @@
 
 typedef struct {
     ERL_NIF_TERM key;
-    int used;
+    unsigned int hash;
 } ht_slot;
 
 // We're using masks, so get the next power of 2 starting with 16.
@@ -43,16 +43,30 @@ ht_size_power_of_2(unsigned int count)
 static inline int
 ht_insert(ErlNifEnv* env, ht_slot* table, unsigned int mask,  ERL_NIF_TERM key, ErlNifUInt64 salt)
 {
-    ErlNifUInt64 h = enif_hash(ERL_NIF_INTERNAL_HASH, key, salt);
-    unsigned int idx = (unsigned int)(h & mask);
-    while(table[idx].used) {
-        if(enif_compare(table[idx].key, key) == 0) {
+    ErlNifBinary bin;
+    unsigned int h = (unsigned int) salt;
+
+    if(mask < HT_STACK_SLOTS && enif_inspect_binary(env, key, &bin) && bin.size <= 16) {
+        // For small keys and small tables use a simpler FNV
+        // hash. Shift per byte to mix higher bits into the table
+        for(size_t i = 0; i < bin.size; i++) {
+            h = (h ^ bin.data[i]) * 16777619;
+            h ^= h >> 15;
+        }
+    } else {
+        h = (unsigned int) enif_hash(ERL_NIF_INTERNAL_HASH, key, salt);
+    }
+
+    h |= 0x80000000;
+    unsigned int idx = h & mask;
+    while(table[idx].hash) {
+        if(table[idx].hash == h && enif_compare(table[idx].key, key) == 0) {
             return 0;
         }
         idx = (idx + 1) & mask;
     }
     table[idx].key = key;
-    table[idx].used = 1;
+    table[idx].hash = h;
     return 1;
 }
 
@@ -164,6 +178,8 @@ make_proplist(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len,
     unsigned int mask = 0;
     ErlNifUInt64 salt = 0;
 
+    dedupe_keys = dedupe_keys && count > 1;
+
     if(dedupe_keys) {
         unsigned int ht_size = ht_size_power_of_2(count);
         table = (ht_size <= HT_STACK_SLOTS)
@@ -171,7 +187,11 @@ make_proplist(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len,
             : (ht_slot*) enif_alloc(ht_size * sizeof(ht_slot));
         memset(table, 0, ht_size * sizeof(ht_slot));
         mask = ht_size - 1;
-        salt = (ErlNifUInt64) enif_monotonic_time(ERL_NIF_NSEC);
+        // Readig the time is kinda expensive, relatively speakding,
+        // so for small tables use the table address as the salt
+        salt = (table == stack_table)
+            ? (size_t) table
+            : (ErlNifUInt64) enif_monotonic_time(ERL_NIF_NSEC);
     }
 
     // Go in reverse: so last value of duplictes keys wins
