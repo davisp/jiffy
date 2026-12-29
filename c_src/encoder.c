@@ -854,6 +854,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
     const ERL_NIF_TERM* tuple;
     ERL_NIF_TERM tmp_argv[3];
     int arity;
+    ErlNifUInt64 uval;
     ErlNifSInt64 lval;
     double dval;
     ErlNifBinary bin;
@@ -1016,6 +1017,13 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
+        } else if(type == ERL_NIF_TERM_TYPE_INTEGER
+                && enif_get_uint64(env, curr, &uval)) {
+            if(!enc_ensure(e, 32)) {
+                ret = enc_error(e, "internal_error");
+                goto done;
+            }
+            e->i += u64ToAsciiTable(&(e->p[e->i]), uval);
         } else if(type == ERL_NIF_TERM_TYPE_FLOAT
                 && enif_get_double(env, curr, &dval)) {
             if(!enc_double(e, dval)) {

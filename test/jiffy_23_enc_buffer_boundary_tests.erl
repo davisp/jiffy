@@ -29,6 +29,12 @@ boundary_sweep_2k_test_() ->
         end, lists:seq(990, 1060))
     end}.
 
+% Make longest number straddle the 2KB boundary
+numbers_sweep_2k_test() ->
+    Nums = [-(1 bsl 63), (1 bsl 64) - 1, -2.2250738585072014e-308],
+    Fun = fun(N) -> roundtrip([binary:copy(<<"a">>, N) | Nums]) end,
+    lists:foreach(Fun, lists:seq(1960, 2050)).
+
 % Test around the doubling growth (we grow our buffer to MAX_CHUNK_SIZE = 64KB)
 boundary_sweep_chunk_growth_test_() ->
     Run = binary:copy(<<"a">>, 70000),
