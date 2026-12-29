@@ -7,10 +7,6 @@
 #include "erl_nif.h"
 
 // Must match MAP_SMALL_MAP_LIMIT in OTP's erts/emulator/beam/erl_map.h.
-// enif_make_map_from_arrays correctly rejects duplicate keys for
-// flatmaps but not for hashmaps (see OTP issue #10975) we rely on
-// detecting when we can skip deduplicating based on the small map
-// size limit.
 #define JIFFY_MAP_SMALL_MAP_LIMIT 32
 // Limit up to when we'll allocate the hash table on the stack.
 // Must be a power of 2, since we're using a bitmask. Also, we want
@@ -141,23 +137,27 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
         vals[i] = pairs[2 * i + 1];
     }
 
-    // With OTP issue #10975 we know enif_make_map_from_arrays works for
-    // small maps (<=32 keys), so we can safely use it and not dedup first.
     if(count <= JIFFY_MAP_SMALL_MAP_LIMIT) {
         // Maps with up to 5 keys gain nothing
         if(count > 5) {
             presort_keys(env, keys, vals, count);
         }
         rv = enif_make_map_from_arrays(env, keys, vals, count, &ret);
-        if(rv) {
-            *out = ret;
-            if(keys != small_keys) {
-                enif_free(keys);
-            }
-            return 1;
-        }
-        // Found dups: fall through, dedup, and try again.
+    } else {
+        // Before the fix for OTP issue #10975 the VM doesn't reject duplicate
+        // keys in large maps, it drops them and may return a broken map
+        size_t size;
+        rv = enif_make_map_from_arrays(env, keys, vals, count, &ret)
+            && enif_get_map_size(env, ret, &size) && size == count;
     }
+    if(rv) {
+        *out = ret;
+        if(keys != small_keys) {
+            enif_free(keys);
+        }
+        return 1;
+    }
+    // Found dups: fall through, dedup, and try again.
 
     // Build a hash table for dedup. Walk arrays from the back so the
     // last JSON value for each key is seen first (last-write-wins).
