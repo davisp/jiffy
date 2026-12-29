@@ -2,7 +2,7 @@
     {description, "JSON Decoder/Encoder."},
     {vsn, "2.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib, xmerl]},
+    {applications, [kernel, stdlib]},
     {maintainers, ["Paul J. Davis", "Nick Vatamaniuc"]},
     {licenses, ["MIT", "BSD-3-Clause"]},
     {links, [{"GitHub", "https://github.com/davisp/jiffy"}]},

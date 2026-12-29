@@ -357,6 +357,18 @@ cases(utf8) ->
         {<<16#ED, 16#A0, 16#80>>, <<16#EF, 16#BF, 16#BD>>},
         {<<16#F4, 16#90, 16#80, 16#80>>, <<16#EF, 16#BF, 16#BD>>},
 
+        % Surrogate pairs combined. Others replaced
+        {<<16#ED, 16#A0, 16#80, 16#ED, 16#B0, 16#80>>, <<16#10000/utf8>>},
+        {<<16#ED, 16#AF, 16#BF, 16#ED, 16#BF, 16#BF>>, <<16#10FFFF/utf8>>},
+        {<<16#ED, 16#B0, 16#80, 16#ED, 16#BF, 16#BF>>,
+            <<16#FFFD/utf8, 16#FFFD/utf8>>},
+        {<<16#ED, 16#AF, 16#BF, 16#ED, 16#A0, 16#80, 16#ED, 16#B0, 16#80>>,
+            <<16#FFFD/utf8, 16#10000/utf8>>},
+
+        % Chars next to surrogates and U+FFFF are kept
+        {<<16#D7FF/utf8, 16#E000/utf8, 16#FFFF/utf8, 16#FF>>,
+            <<16#D7FF/utf8, 16#E000/utf8, 16#FFFF/utf8, 16#FFFD/utf8>>},
+
         % Not enough extension bytes
         {<<16#C0>>, <<16#EF, 16#BF, 16#BD>>},
 
