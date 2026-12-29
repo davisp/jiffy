@@ -1007,7 +1007,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                             }
                             if(!make_object(env, members, count, &val,
                                     d->return_maps, d->dedupe_keys)) {
-                                ret = dec_error(d, "internal_object_error");
+                                ret = dec_error(d, "insufficient_memory");
                                 goto done;
                             }
                         }

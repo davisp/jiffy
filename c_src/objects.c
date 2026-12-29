@@ -129,6 +129,9 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
     ERL_NIF_TERM* keys = (count <= JIFFY_MAP_SMALL_MAP_LIMIT)
         ? small_keys
         : (ERL_NIF_TERM*) enif_alloc(count * sizeof(ERL_NIF_TERM));
+    if(keys == NULL) {
+        return 0;
+    }
     // vals move down to start of pairs
     ERL_NIF_TERM* vals = pairs;
 
@@ -152,10 +155,7 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
     }
     if(rv) {
         *out = ret;
-        if(keys != small_keys) {
-            enif_free(keys);
-        }
-        return 1;
+        goto done;
     }
     // Found dups: fall through, dedup, and try again.
 
@@ -166,6 +166,9 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
     ht_slot* table = (ht_size <= HT_STACK_SLOTS)
         ? stack_table
         : (ht_slot*) enif_alloc(ht_size * sizeof(ht_slot));
+    if(table == NULL) {
+        goto done;
+    }
     memset(table, 0, ht_size * sizeof(ht_slot));
     unsigned int mask = ht_size - 1;
     ErlNifUInt64 salt = (ErlNifUInt64) enif_monotonic_time(ERL_NIF_NSEC);
@@ -188,13 +191,13 @@ make_map(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len, ERL_NIF_TERM* out)
         vals + count - unique,
         unique, &ret);
     assert(rv && "enif_make_map_from_arrays failed after dedup");
+    *out = ret;
 
+done:
     if(keys != small_keys) {
         enif_free(keys);
     }
-
-    *out = ret;
-    return 1;
+    return rv;
 }
 
 
@@ -230,6 +233,9 @@ make_proplist(ErlNifEnv* env, ERL_NIF_TERM* pairs, size_t len,
         table = (ht_size <= HT_STACK_SLOTS)
             ? stack_table
             : (ht_slot*) enif_alloc(ht_size * sizeof(ht_slot));
+        if(table == NULL) {
+            return 0;
+        }
         memset(table, 0, ht_size * sizeof(ht_slot));
         mask = ht_size - 1;
         // Readig the time is kinda expensive, relatively speakding,
