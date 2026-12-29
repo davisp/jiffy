@@ -643,6 +643,17 @@ dec_number(Decoder* d, ERL_NIF_TERM* value)
         return 1;
     }
 
+    // integers < 2^64-1 don't need finish_decode called. Also handle
+    // a corner case where fcc misses the overflow of 20 digits
+    // starting with a 1
+    uint64_t uval;
+    if(jn.kind == FFC_JSON_NUM_KIND_INT64
+            && (r.ptr - nstart < 20 || *nstart == '1')
+            && ffc_from_chars_u64(nstart, r.ptr, 10, &uval).outcome == FFC_OUTCOME_OK) {
+        *value = enif_make_uint64(d->env, uval);
+        return 1;
+    }
+
     ERL_NIF_TERM num_type = (jn.kind == FFC_JSON_NUM_KIND_INT64)
         ? d->atoms->atom_bignum
         : d->atoms->atom_bigdbl;
