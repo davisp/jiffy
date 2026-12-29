@@ -27,6 +27,17 @@ number_powers_of_ten_test() ->
     ?assertEqual(Ints, dec(enc(Ints))).
 
 
+% Input ends with number but more digits follow behind
+number_at_end_test() ->
+    Digits = <<"1234567890123456789012345">>,
+    Ints = [binary:part(Digits, 0, N) || N <- lists:seq(1, 25)],
+    lists:foreach(fun(N) ->
+        Bin = <<(binary:copy(<<" ">>, 64))/binary, N/binary, Digits/binary>>,
+        Json = binary:part(Bin, 0, 64 + byte_size(N)),
+        ?assertEqual(dec(<<"[", N/binary, "]">>), [dec(Json)])
+    end, [<<"1e1">> | Ints ++ [<<"1.", I/binary>> || I <- Ints]]).
+
+
 gen(ok, {J, E}) ->
     gen(ok, {J, E, J});
 gen(ok, {J1, E, J2}) ->
