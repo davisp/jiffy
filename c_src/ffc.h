@@ -103,29 +103,21 @@
    authored by Daniel Lemire
 */
 
-#ifndef FFC_H
-#define FFC_H
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 #ifndef FFC_API
 #define FFC_API
 
 #define FFC_VERSION_YEAR  26
-#define FFC_VERSION_MONTH 09
-#define FFC_VERSION_BUILD 01
+#define FFC_VERSION_MONTH 12
+#define FFC_VERSION_BUILD 1
 #define FFC_VERSION ((FFC_VERSION_YEAR << 16) | (FFC_VERSION_MONTH << 8) | (FFC_VERSION_BUILD))
-#define FFC_VERSION_STRINGIFY_(x) #x
-#define FFC_VERSION_STRINGIFY(x) FFC_VERSION_STRINGIFY_(x)
-#define FFC_VERSION_STRING \
-  FFC_VERSION_STRINGIFY(FFC_VERSION_YEAR) "." \
-  FFC_VERSION_STRINGIFY(FFC_VERSION_MONTH) "." \
-  FFC_VERSION_STRINGIFY(FFC_VERSION_BUILD)
+#define FFC_VERSION_STRING "26.12.01"
 
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* always_inline marker for internal static helpers.
  * common.h re-uses this same definition under an #ifndef guard. */
@@ -237,47 +229,8 @@ ffc_result ffc_parse_double(size_t len, const char *input, double *out);
  * `fast_float::chars_format::general` which allows both `fixed` and
  * `scientific`.
  */
-/* When included from a FFC_IMPL translation unit, the critical-path API
- * functions below are declared always_inline so calls in that same TU get the
- * parser specialized at the call site. In non-FFC_IMPL TUs the declarations
- * are plain extern.
- *
- * FFC_API_INLINE is the one place that knows how to spell this so that the
- * function is force-inlined in-TU while still being emitted as an external
- * symbol for callers in other TUs:
- *  - Clang honors always_inline without the `inline` keyword, in C and C++.
- *    Spelling it with `inline` would give the function inline linkage in C++
- *    and the symbol would not be emitted, breaking separate-TU callers.
- *  - GCC only honors always_inline on functions declared `inline`; in C99
- *    `extern inline` still yields an external definition. In C++ it would
- *    not, so the GCC branch is C-only.
- *  - Elsewhere the API is left out-of-line. */
-#if defined(__clang__)
-#  define FFC_API_INLINE __attribute__((always_inline))
-#elif defined(__GNUC__) && !defined(__cplusplus)
-#  define FFC_API_INLINE extern __attribute__((always_inline)) inline
-#else
-#  define FFC_API_INLINE
-#endif
-
-/* Double parsing is always inlined in the FFC_IMPL TU. */
-#ifdef FFC_IMPL
-#  define FFC_DOUBLE_IMPL_INLINE FFC_API_INLINE
-#else
-#  define FFC_DOUBLE_IMPL_INLINE
-#endif
-
-/* Float parsing is inlined only when FFC_ENABLE_FLOAT_INLINING is also
- * defined: it speeds up float parsing considerably but grows the caller and
- * has been measured to cost double parsing in the same TU a few percent. */
-#if defined(FFC_IMPL) && defined(FFC_ENABLE_FLOAT_INLINING)
-#  define FFC_FLOAT_IMPL_INLINE FFC_API_INLINE
-#else
-#  define FFC_FLOAT_IMPL_INLINE
-#endif
-
-FFC_DOUBLE_IMPL_INLINE ffc_result ffc_from_chars_double(const char *start, const char *end, double* out);
-FFC_DOUBLE_IMPL_INLINE ffc_result ffc_from_chars_double_options(const char *start, const char *end, double* out, ffc_parse_options options);
+ffc_result ffc_from_chars_double(const char *start, const char *end, double* out);
+ffc_result ffc_from_chars_double_options(const char *start, const char *end, double* out, ffc_parse_options options);
 
 /*
  * A simplified API; the result will be 0.0 on error, not uninitialized.
@@ -285,8 +238,8 @@ FFC_DOUBLE_IMPL_INLINE ffc_result ffc_from_chars_double_options(const char *star
  */
 float      ffc_parse_float_simple(size_t len, const char *s, ffc_outcome *outcome);
 ffc_result ffc_parse_float(size_t len, const char *s, float *out);
-FFC_FLOAT_IMPL_INLINE ffc_result ffc_from_chars_float(const char *start,  const char *end, float* out);
-FFC_FLOAT_IMPL_INLINE ffc_result ffc_from_chars_float_options(const char *start,  const char *end, float* out, ffc_parse_options options);
+ffc_result ffc_from_chars_float(const char *start,  const char *end, float* out);
+ffc_result ffc_from_chars_float_options(const char *start,  const char *end, float* out, ffc_parse_options options);
 
 
 
@@ -371,9 +324,35 @@ ffc_result ffc_parse_json_number(const char *start, const char *end, ffc_json_nu
  */
 size_t ffc_format_double_fixed(char *buf, size_t cap, double value, int places);
 
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
 #endif // FFC_API
 
-#ifdef FFC_IMPL
+#if defined(FFC_IMPL) && !defined(FFC_IMPL_INCLUDED)
+#define FFC_IMPL_INCLUDED
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Force-inline the hot API functions in this TU; they stay exported. */
+#if defined(__clang__)
+#  define FFC_API_INLINE __attribute__((always_inline))
+#elif defined(__GNUC__) && !defined(__cplusplus)
+#  define FFC_API_INLINE extern __attribute__((always_inline)) inline
+#else
+#  define FFC_API_INLINE
+#endif
+
+#define FFC_DOUBLE_IMPL_INLINE FFC_API_INLINE
+
+#ifdef FFC_ENABLE_FLOAT_INLINING
+#  define FFC_FLOAT_IMPL_INLINE FFC_API_INLINE
+#else
+#  define FFC_FLOAT_IMPL_INLINE
+#endif
 
 #ifndef FFC_COMMON_H
 #define FFC_COMMON_H
@@ -1299,6 +1278,71 @@ ffc_loop_parse_if_eight_digits(char const **p, char const *const pend,
   }
 }
 
+// Same as ffc_parse_eight_digits_unrolled_swar, but each byte already holds
+// the value of its digit (0..9) instead of its ASCII code. Zero bytes act as
+// leading zeros.
+ffc_internal ffc_inline uint32_t
+ffc_parse_eight_digit_values_swar(uint64_t val) {
+  uint64_t const mask = 0x000000FF000000FF;
+  uint64_t const mul1 = 0x000F424000000064; // 100 + (1000000ULL << 32)
+  uint64_t const mul2 = 0x0000271000000001; // 1 + (10000ULL << 32)
+  val = (val * 10) + (val >> 8); // val = (val * 2561) >> 8;
+  val = (((val & mask) * mul1) + (((val >> 16) & mask) * mul2)) >> 32;
+  return (uint32_t)val;
+}
+
+// x is non-zero and has only 0x80 bits set: index of its lowest marked byte.
+ffc_internal ffc_inline uint32_t
+ffc_first_marked_byte(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+  return (uint32_t)__builtin_ctzll(x) >> 3;
+#else
+  return (uint32_t)((((x - 1) & 0x0101010101010101ULL) * 0x0101010101010101ULL) >> 56) - 1;
+#endif
+}
+
+// Consume a run of decimal digits into *i.
+// CONTRACT: pend - *p >= 8 and **p is a digit.
+//
+// Loads 8 bytes, marks the high bit of every byte that is not a digit, and
+// counts the digits before the first mark. Carries and borrows only move
+// upwards, so the bytes up to and including the first non-digit are marked
+// correctly, and that is all the count looks at. With 1 to 7 digits every
+// count runs the same instructions, so there is no loop whose trip count the
+// branch predictor has to guess, and no probe that can fail.
+// Prior work: fast_float PR 438, simdjson PR 3079.
+ffc_internal ffc_inline void
+ffc_parse_digits_counted(char const **p, char const *const pend, uint64_t *i) {
+  static const uint64_t small_powers_of_ten[8] = {
+      1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL};
+  for (;;) {
+    uint64_t const val = ffc_read8_to_u64(*p);
+    uint64_t const non_digits =
+        ((val + 0x4646464646464646) | (val - 0x3030303030303030)) & 0x8080808080808080;
+    if (non_digits != 0) {
+      uint32_t const n = ffc_first_marked_byte(non_digits); // 1..7
+      // The digit bytes are 0..9 after the subtraction; shifting them to the
+      // top discards the other bytes and shifts in leading zeros.
+      *i = (*i * small_powers_of_ten[n]) +
+           ffc_parse_eight_digit_values_swar((val - 0x3030303030303030) << (64 - 8 * n));
+      *p += n;
+      return;
+    }
+    *i = (*i * 100000000) + ffc_parse_eight_digits_unrolled_swar(val); // might overflow, handled later
+    *p += 8;
+    if ((*p == pend) || !ffc_is_integer(**p)) {
+      return;
+    }
+    if (pend - *p < 8) {
+      break;
+    }
+  }
+  do { // fewer than 8 bytes left
+    *i = FFC_DIGIT_ACC10(*i, **p - '0');
+    ++*p;
+  } while ((*p != pend) && ffc_is_integer(**p));
+}
+
 /* section end: read digits */
 
 /* section: parse */
@@ -1376,8 +1420,10 @@ ffc_parsed ffc_parse_number_string(
 
   uint64_t i = 0; // an unsigned int avoids signed overflows (which are bad)
 
-  // Integer scan: the first 5 digits are read straight-line, longer runs
-  // continue in the while loop. The common 1-5 digit case stays branch-light.
+  // Integer scan: the first 3 digits are read straight-line, which keeps the
+  // common short integer part of a float branch-light. Longer runs count their
+  // digits 8 bytes at a time when 8 bytes are available, and otherwise
+  // continue straight-line and then byte by byte.
   if ((p != pend) && ffc_is_integer(*p)) {
     i = (uint64_t)(*p++ - '0');
     if ((p != pend) && ffc_is_integer(*p)) {
@@ -1385,12 +1431,16 @@ ffc_parsed ffc_parse_number_string(
       if ((p != pend) && ffc_is_integer(*p)) {
         i = FFC_DIGIT_ACC10(i, *p++ - '0');
         if ((p != pend) && ffc_is_integer(*p)) {
-          i = FFC_DIGIT_ACC10(i, *p++ - '0');
-          if ((p != pend) && ffc_is_integer(*p)) {
+          if (pend - p >= 8) {
+            ffc_parse_digits_counted(&p, pend, &i);
+          } else {
             i = FFC_DIGIT_ACC10(i, *p++ - '0');
-            while ((p != pend) && ffc_is_integer(*p)) {
-              i = FFC_DIGIT_ACC10(i, *p - '0'); // might overflow, handled later
-              ++p;
+            if ((p != pend) && ffc_is_integer(*p)) {
+              i = FFC_DIGIT_ACC10(i, *p++ - '0');
+              while ((p != pend) && ffc_is_integer(*p)) {
+                i = FFC_DIGIT_ACC10(i, *p - '0'); // might overflow, handled later
+                ++p;
+              }
             }
           }
         }
@@ -3565,7 +3615,6 @@ ffc_result ffc_from_chars(char* first, char* last, ffc_parse_options options, ff
   return ffc_from_chars_advanced(pns, value, vk);
 }
 
-/* See FFC_API_INLINE in api.h: force-inlined in this TU, still exported. */
 FFC_DOUBLE_IMPL_INLINE ffc_result ffc_from_chars_double_options(const char *start, const char *end, double* out, ffc_parse_options options) {
   // It would be UB to directly use *out as our ffc_value, even though its the same layout
   ffc_value out_value = {0};
@@ -3739,11 +3788,21 @@ ffc_result ffc_parse_json_number(const char *start, const char *end,
 
   ffc_result r;
   if (is_integer) {
-    ffc_int_value v = {0};
-    r = ffc_parse_int_string(start, end, &v, FFC_INT_KIND_S64, opts, 10);
     out->kind = FFC_JSON_NUM_KIND_INT64;
-    if (r.outcome == FFC_OUTCOME_OK) {
-      out->value.i64 = v.s64;
+    r.ptr = pns.lastmatch;
+    if (pns.int_part_len <= 18) {
+      out->value.i64 = pns.negative ? -(int64_t)pns.mantissa : (int64_t)pns.mantissa;
+      r.outcome = FFC_OUTCOME_OK;
+    } else if (pns.int_part_len == 19) {
+      uint64_t max_mag = pns.negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+      if (pns.mantissa <= max_mag) {
+        out->value.i64 = pns.negative ? (int64_t)(0ULL - pns.mantissa) : (int64_t)pns.mantissa;
+        r.outcome = FFC_OUTCOME_OK;
+      } else {
+        r.outcome = FFC_OUTCOME_OUT_OF_RANGE;
+      }
+    } else {
+      r.outcome = FFC_OUTCOME_OUT_OF_RANGE;
     }
   } else {
     ffc_value v = {0};
@@ -3788,11 +3847,9 @@ ffc_result ffc_parse_json_number(const char *start, const char *end,
 
 #undef FFC_POWERS_OF_5_NUMBER_OF_ENTRIES
 
-#endif /* FFC_IMPL */
-
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
 
-#endif /* FFC_H */
+#endif /* FFC_IMPL && !FFC_IMPL_INCLUDED */
 
