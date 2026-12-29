@@ -523,18 +523,6 @@ enc_atom(Encoder* e, ERL_NIF_TERM val)
 #endif
 }
 
-static int
-enc_string(Encoder* e, ERL_NIF_TERM val)
-{
-    ErlNifBinary bin;
-
-    if(!enif_inspect_binary(e->env, val, &bin)) {
-        return 0;
-    }
-
-    return enc_quoted(e, bin.data, bin.size, 0);
-}
-
 // From https://www.slideshare.net/andreialexandrescu1/three-optimization-tips-for-c-15708507
 
 #define P01 10
@@ -656,23 +644,22 @@ enc_char(Encoder* e, char c)
 static inline int
 enc_object_key(ErlNifEnv *env, Encoder* e, ERL_NIF_TERM val)
 {
+    ErlNifBinary bin;
     ErlNifSInt64 ival;
     double dval;
 
-    switch(enif_term_type(env, val)) {
-        case ERL_NIF_TERM_TYPE_BITSTRING:
-            return enc_string(e, val);
-        case ERL_NIF_TERM_TYPE_ATOM:
-            return enc_atom(e, val);
-        case ERL_NIF_TERM_TYPE_INTEGER:
-            return enif_get_int64(env, val, &ival)
-                && enc_char(e, '"') && enc_long(e, ival) && enc_char(e, '"');
-        case ERL_NIF_TERM_TYPE_FLOAT:
-            return enif_get_double(env, val, &dval)
-                && enc_char(e, '"') && enc_double(e, dval) && enc_char(e, '"');
-        default:
-            return 0;
+    // Most keys are binaries or atoms, so skip the enif_term_type call
+    if(JIFFY_LIKELY(enif_inspect_binary(env, val, &bin))) {
+        return enc_quoted(e, bin.data, bin.size, 0);
     }
+    if(enc_atom(e, val)) {
+        return 1;
+    }
+
+    return enc_char(e, '"')
+        && ((enif_get_int64(env, val, &ival) && enc_long(e, ival))
+            || (enif_get_double(env, val, &dval) && enc_double(e, dval)))
+        && enc_char(e, '"');
 }
 
 static int
