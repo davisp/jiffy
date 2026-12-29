@@ -10,7 +10,10 @@ fix({Props}) ->
 fix(Values) when is_list(Values) ->
     fix_array(Values, []);
 fix(Bin) when is_binary(Bin) ->
-    fix_bin(Bin);
+    case unicode:characters_to_binary(Bin) of
+        Bin -> Bin;
+        _ -> fix_bin(Bin)
+    end;
 fix(Val) ->
     maybe_map(Val).
 
@@ -41,7 +44,7 @@ fix_bin(Bin) ->
     Dec0 = loose_decode(Bin, 0, []),
     Dec1 = try_combining(Dec0, []),
     Dec2 = replace_garbage(Dec1, []),
-    list_to_binary(xmerl_ucs:to_utf8(Dec2)).
+    unicode:characters_to_binary(Dec2).
 
 
 loose_decode(Bin, O, Acc) ->
@@ -89,23 +92,18 @@ count_continuation_bytes(R, O) ->
 
 try_combining([], Acc) ->
     lists:reverse(Acc);
-try_combining([H, L | Rest], Acc) when H >= 16#D800, H =< 16#DFFF,
-                                        L >= 16#D800, L =< 16#DFFF ->
-    Bin = <<H:16/big-unsigned-integer, L:16/big-unsigned-integer>>,
-    try
-        [C] = xmerl_ucs:from_utf16be(Bin),
-        try_combining(Rest, [C | Acc])
-    catch _:_ ->
-        try_combining(Rest, [L, H | Acc])
-    end;
+try_combining([H, L | Rest], Acc) when H >= 16#D800, H =< 16#DBFF,
+                                        L >= 16#DC00, L =< 16#DFFF ->
+    <<C/utf16>> = <<H:16, L:16>>,
+    try_combining(Rest, [C | Acc]);
 try_combining([C | Rest], Acc) ->
     try_combining(Rest, [C | Acc]).
 
 
 replace_garbage([], Acc) ->
     lists:reverse(Acc);
+replace_garbage([C | Rest], Acc) when C >= 16#D800, C =< 16#DFFF;
+                                        C > 16#10FFFF ->
+    replace_garbage(Rest, [16#FFFD | Acc]);
 replace_garbage([C | Rest], Acc) ->
-    case xmerl_ucs:is_unicode(C) of
-        true -> replace_garbage(Rest, [C | Acc]);
-        false -> replace_garbage(Rest, [16#FFFD | Acc])
-    end.
+    replace_garbage(Rest, [C | Acc]).
