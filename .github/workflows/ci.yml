@@ -58,6 +58,23 @@ jobs:
           apt install -y --no-install-recommends --no-install-suggests lcov
           make REBAR=rebar3 coverage
 
+  sanitizers:
+    name: sanitizers
+    runs-on: ubuntu-latest
+    container:
+      image: erlang:28
+    steps:
+      - uses: actions/checkout@v6
+      - name: make check with ASan and UBSan
+        run: |
+          export CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined"
+          export LDFLAGS="-fsanitize=address,undefined"
+          make build
+          # Preload asan with erl since it's not built with it
+          # Don't detect leaks as erl always has some leaks it seems
+          export ASAN_OPTIONS=detect_leaks=0 ERL_FLAGS="+Mea min"
+          LD_PRELOAD=$(gcc -print-file-name=libasan.so) make eunit
+
   # Do some min/max gcc/clang versions.
   # Oldest gcc is 8 from OTP 22/23 containers.
   compilers:
