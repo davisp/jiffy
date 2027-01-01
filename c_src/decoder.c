@@ -670,12 +670,20 @@ dec_number(Decoder* d, ERL_NIF_TERM* value)
 static inline size_t
 skip_whitespace(const unsigned char* JIFFY_RESTRICT p, size_t len, size_t i)
 {
+    // Most tokens don't have whitespace before
+    if(i < len && p[i] > ' ') {
+        return i;
+    }
     while(i < len && (
             p[i] == ' ' ||
             p[i] == '\n' ||
             p[i] == '\r' ||
             p[i] == '\t')) {
         i++;
+        // Check for indentation
+        while(len - i >= 8 && memcmp(p + i, "        ", 8) == 0) {
+            i += 8;
+        }
     }
     return i;
 }
@@ -784,7 +792,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
     const unsigned char* JIFFY_RESTRICT p = d->p;
     const size_t len = d->len;
 
-    while(d->i < bin.size) {
+    while((d->i = skip_whitespace(p, len, d->i)) < len) {
         bytes_processed = d->i - start;
 
         if(bytes_processed >= yt) {
@@ -817,12 +825,6 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
         switch(state) {
             case st_value:
                 switch(d->p[d->i]) {
-                    case ' ':
-                    case '\n':
-                    case '\r':
-                    case '\t':
-                        d->i = skip_whitespace(p, len, d->i + 1);
-                        continue;
                     case 'n':
                         if(d->i + 3 >= d->len) {
                             ret = dec_error(d, "invalid_literal");
@@ -922,12 +924,6 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
 
             case st_key:
                 switch(d->p[d->i]) {
-                    case ' ':
-                    case '\n':
-                    case '\r':
-                    case '\t':
-                        d->i = skip_whitespace(p, len, d->i + 1);
-                        break;
                     case '\"':
                         if(!dec_string(d, &val)) {
                             ret = dec_error(d, "invalid_string");
@@ -953,12 +949,6 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
 
             case st_colon:
                 switch(d->p[d->i]) {
-                    case ' ':
-                    case '\n':
-                    case '\r':
-                    case '\t':
-                        d->i = skip_whitespace(p, len, d->i + 1);
-                        break;
                     case ':':
                         state = st_value;
                         d->i++;
@@ -971,12 +961,6 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
 
             case st_comma:
                 switch(d->p[d->i]) {
-                    case ' ':
-                    case '\n':
-                    case '\r':
-                    case '\t':
-                        d->i = skip_whitespace(p, len, d->i + 1);
-                        break;
                     case ',':
                         switch(dec_curr(d)) {
                             case st_object:
@@ -1039,17 +1023,7 @@ dec_run(ErlNifEnv* env, Decoder* d, ERL_NIF_TERM res, ERL_NIF_TERM arg,
                 break;
 
             case st_done:
-                switch(d->p[d->i]) {
-                    case ' ':
-                    case '\n':
-                    case '\r':
-                    case '\t':
-                        d->i = skip_whitespace(p, len, d->i + 1);
-                        break;
-                    default:
-                        goto decode_done;
-                }
-                break;
+                goto decode_done;
 
             default:
                 ret = dec_error(d, "invalid_internal_state");
