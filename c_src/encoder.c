@@ -413,6 +413,13 @@ enc_quoted(Encoder* e,
 
     e->p[e->i++] = '\"';
 
+    // Guess if we're dealing with plain ASCII by checking
+    // first char
+    if(size > 0 && data[0] < 0x80 && !e->escape_forward_slashes) {
+        i = jiffy_copy_ascii(&(e->p[e->i]), data, size);
+        e->i += i;
+    }
+
     while(i < size) {
         if(!enc_ensure(e, MAX_ESCAPE_LEN)) {
             return 0;
