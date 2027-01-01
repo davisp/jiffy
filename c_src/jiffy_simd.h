@@ -16,20 +16,24 @@
 // ===
 // % clang-22 -march=native -S -O3 -Rpass='.*vectoriz.*' -I "$ERL_INC" -I c_src  -c c_src/jiffy.c  -o jiffy.s 2>&1 | grep -i -w 'vectorized' | grep simd
 //
-//   c_src/jiffy_simd.h:83:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
-//   c_src/jiffy_simd.h:83:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
-//   c_src/jiffy_simd.h:103:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
+//   c_src/jiffy_simd.h:87:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
+//   c_src/jiffy_simd.h:87:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
+//   c_src/jiffy_simd.h:87:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
+//   c_src/jiffy_simd.h:87:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
+//   c_src/jiffy_simd.h:107:5: remark: vectorized loop (vectorization width: 16, interleaved count: 1) [-Rpass=loop-vectorize]
 //
 // GCC
 // ====
 // % gcc -march=native -S -O3 -fopt-info-vec-all -I "$ERL_INC" -I c_src  -c c_src/jiffy.c -o jiffy.s 2>&1 | grep -i -w 'optimized'| grep simd
 //
-//   c_src/jiffy_simd.h:126:20: optimized: loop vectorized using 32 byte vectors
-//   c_src/jiffy_simd.h:88:17: optimized: basic block part vectorized using 16 byte vectors
-//   c_src/jiffy_simd.h:126:20: optimized: loop vectorized using 32 byte vectors
-//   c_src/jiffy_simd.h:142:51: optimized: loop vectorized using 32 byte vectors
-//   c_src/jiffy_simd.h:105:17: optimized: basic block part vectorized using 16 byte vectors
-//   c_src/jiffy_simd.h:88:17: optimized: basic block part vectorized using 16 byte vectors
+//   c_src/jiffy_simd.h:130:20: optimized: loop vectorized using 32 byte vectors
+//   c_src/jiffy_simd.h:92:17: optimized: basic block part vectorized using 16 byte vectors
+//   c_src/jiffy_simd.h:130:20: optimized: loop vectorized using 32 byte vectors
+//   c_src/jiffy_simd.h:146:51: optimized: loop vectorized using 32 byte vectors
+//   c_src/jiffy_simd.h:87:23: optimized: loop vectorized using 16 byte vectors
+//   c_src/jiffy_simd.h:92:17: optimized: basic block part vectorized using 16 byte vectors
+//   c_src/jiffy_simd.h:109:17: optimized: basic block part vectorized using 16 byte vectors
+//   c_src/jiffy_simd.h:92:17: optimized: basic block part vectorized using 16 byte vectors
 
 #ifndef JIFFY_SIMD_H
 #define JIFFY_SIMD_H
@@ -140,6 +144,64 @@ jiffy_scan_utf8_string_body(const unsigned char* JIFFY_RESTRICT p, size_t len, s
         }
     }
     while (i < len && p[i] >= 0x20 && p[i] != '"' && p[i] != '\\') {
+        i++;
+    }
+    return i;
+}
+
+// Return 0 when all 8 chars are plain ASCII
+static inline uint64_t
+jiffy_word_stops(uint64_t w)
+{
+    // Non ASCII chars have the top bit set then subtractions set the
+    // top bit of a ctrl char, \ or quote
+    const uint64_t ones = 0x0101010101010101ULL;
+    return (w |
+            (w - ones * 0x20) |
+            ((w ^ ones * '"') - ones) |
+            ((w ^ ones * '\\') - ones)) & ones * 0x80;
+}
+
+// Copy until first non-ASCII char. Last block/word overlaps the one
+// before it, so the end doesn't have to go byte by byte.
+static inline size_t
+jiffy_copy_ascii(unsigned char* JIFFY_RESTRICT dst, const unsigned char* JIFFY_RESTRICT p, size_t len)
+{
+    uint64_t v, w;
+    uint32_t a, b;
+    size_t i = 0;
+
+    if (len >= 16) {
+        for (; i < len - 16; i += 16) {
+            int n = jiffy_ascii_block(p + i);
+            memcpy(dst + i, p + i, 16);
+            if (n < 16) {
+                return i + n;
+            }
+        }
+        i = len - 16;
+        memcpy(dst + i, p + i, 16);
+        return i + jiffy_ascii_block(p + i);
+    }
+    if (len >= 8) {
+        memcpy(&v, p, 8);
+        memcpy(&w, p + len - 8, 8);
+        memcpy(dst, &v, 8);
+        memcpy(dst + len - 8, &w, 8);
+        if (!(jiffy_word_stops(v) | jiffy_word_stops(w))) {
+            return len;
+        }
+    } else if (len >= 4) {
+        memcpy(&a, p, 4);
+        memcpy(&b, p + len - 4, 4);
+        memcpy(dst, &a, 4);
+        memcpy(dst + len - 4, &b, 4);
+        if (!jiffy_word_stops(a | (uint64_t) b << 32)) {
+            return len;
+        }
+    }
+    while (i < len && jiffy_is_plain(p[i])) {
+        dst[i] = p[i];
         i++;
     }
     return i;

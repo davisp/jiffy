@@ -130,17 +130,22 @@ ascii_scan_error_position_test() ->
     ],
     ok.
 
-% Same idea but for the encoder: control bytes have to be escaped
-% wherever they land in the block.
-ascii_scan_encode_control_test() ->
-    Tail = binary:copy(<<"b">>, 16),
+% Same idea but for the encoder: bytes have to be escaped wherever
+% they land.  Try different tail sizes since we have a block copy
+% optimization depending on the bytes left.
+ascii_scan_encode_escape_test() ->
     [
         begin
-            Prefix = binary:copy(<<"a">>, N),
+            Prefix = binary:copy(<<"A">>, N),
+            Tail = binary:copy(<<"B">>, M),
             Json = <<$", Prefix/binary, Esc/binary, Tail/binary, $">>,
             ?assertEqual(Json, enc(<<Prefix/binary, C, Tail/binary>>))
         end
-     || N <- lists:seq(1, 33), {C, Esc} <- [{0, <<"\\u0000">>}, {16#1F, <<"\\u001F">>}]
+     || N <- lists:seq(0, 33), M <- lists:seq(0, 17),
+        {C, Esc} <- [
+            {0, <<"\\u0000">>}, {16#1F, <<"\\u001F">>}, {$", <<"\\\"">>},
+            {$\\, <<"\\\\">>}, {$\s, <<" ">>}, {16#7F, <<16#7F>>}
+        ]
     ],
     ok.
 
