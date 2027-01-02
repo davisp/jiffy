@@ -20,7 +20,7 @@ number_double_test_() ->
     [gen(floats, Case) || Case <- cases(floats)].
 
 
-% The encoder counts the digits first, so try both ends of each range
+% Integers with each number of digits, from both ends of the range
 number_powers_of_ten_test() ->
     Pows = [list_to_integer([$1 | lists:duplicate(N, $0)]) || N <- lists:seq(1, 20)],
     Ints = [S * (P - D) || P <- Pows, S <- [1, -1], D <- [0, 1]],

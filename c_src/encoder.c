@@ -531,45 +531,8 @@ enc_atom(Encoder* e, ERL_NIF_TERM val)
 }
 
 // From https://www.slideshare.net/andreialexandrescu1/three-optimization-tips-for-c-15708507
-
-#define P01 10
-#define P02 100
-#define P03 1000
-#define P04 10000
-#define P05 100000
-#define P06 1000000
-#define P07 10000000
-#define P08 100000000
-#define P09 1000000000
-#define P10 10000000000
-#define P11 100000000000L
-#define P12 1000000000000L
-
-static inline int
-digits10(ErlNifUInt64 v)
-{
-    if (v < P01) return 1;
-    if (v < P02) return 2;
-    if (v < P03) return 3;
-    if (v < P12) {
-        if (v < P08) {
-            if (v < P06) {
-                if (v < P04) {
-                    return 4;
-                }
-                return 5 + (v >= P05);
-            }
-            return 7 + (v >= P07);
-        }
-        if (v < P10) {
-            return 9 + (v >= P09);
-        }
-        return 11 + (v >= P11);
-    }
-    return 12 + digits10(v / P12);
-}
-
-static inline unsigned int
+// but written from the front, so there is no need to count the digits first
+static unsigned char*
 u64ToAsciiTable(unsigned char *dst, ErlNifUInt64 value)
 {
     static const char digits[201] =
@@ -578,34 +541,36 @@ u64ToAsciiTable(unsigned char *dst, ErlNifUInt64 value)
         "4041424344454647484950515253545556575859"
         "6061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
-    const int length = digits10(value);
-    int next = length - 1;
-    while (value >= 100) {
-        const int i = (value % 100) * 2;
-        value /= 100;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
-        next -= 2;
+    unsigned int low;
+
+    if(value < 10) {
+        *dst = '0' + value;
+        return dst + 1;
     }
-    // Handle last 1-2 digits.
-    if (value < 10) {
-        dst[next] = '0' + (unsigned int) value;
-    } else {
-        const int i = (unsigned int) value * 2;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
+    if(value < 100) {
+        memcpy(dst, digits + 2 * value, 2);
+        return dst + 2;
     }
-    return length;
+    if(value < 10000) {
+        dst = u64ToAsciiTable(dst, value / 100);
+        memcpy(dst, digits + 2 * (value % 100), 2);
+        return dst + 2;
+    }
+    low = value % 10000;
+    dst = u64ToAsciiTable(dst, value / 10000);
+    memcpy(dst, digits + 2 * (low / 100), 2);
+    memcpy(dst + 2, digits + 2 * (low % 100), 2);
+    return dst + 4;
 }
 
-static inline unsigned
+static inline unsigned char*
 i64ToAsciiTable(unsigned char *dst, ErlNifSInt64 value)
 {
     if (value < 0) {
         *dst++ = '-';
         // Negate as unsigned: -value overflows for the smallest 64 bit
         // integer, and signed overflow is undefined behavior
-        return 1 + u64ToAsciiTable(dst, 0 - (ErlNifUInt64) value);
+        return u64ToAsciiTable(dst, 0 - (ErlNifUInt64) value);
     } else {
         return u64ToAsciiTable(dst, value);
     }
@@ -618,7 +583,7 @@ enc_long(Encoder* e, ErlNifSInt64 val)
         return 0;
     }
 
-    e->i += i64ToAsciiTable(&(e->p[e->i]), val);
+    e->i = i64ToAsciiTable(&(e->p[e->i]), val) - e->p;
 
     return 1;
 }
@@ -1030,7 +995,7 @@ enc_run(ErlNifEnv* env, Encoder* e, ERL_NIF_TERM res, ERL_NIF_TERM terms,
                 ret = enc_error(e, "internal_error");
                 goto done;
             }
-            e->i += u64ToAsciiTable(&(e->p[e->i]), uval);
+            e->i = u64ToAsciiTable(&(e->p[e->i]), uval) - e->p;
         } else if(type == ERL_NIF_TERM_TYPE_FLOAT
                 && enif_get_double(env, curr, &dval)) {
             if(!enc_double(e, dval)) {
